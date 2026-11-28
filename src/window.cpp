@@ -1226,6 +1226,23 @@ SK_Input_ClearKeyboardState (void)
   }
 }
 
+// [FocusDiag] Temporary diagnostics for focus loss with DXVK (Mirror's Edge Catalyst)
+static void
+SK_FocusDiag (const wchar_t* wszWhat, HWND hWnd, WPARAM wParam, LPARAM lParam, LPCVOID pCaller)
+{
+  HWND  hWndFg  = GetForegroundWindow ();
+  DWORD dwFgPid = 0;
+  DWORD dwFgTid = GetWindowThreadProcessId (hWndFg, &dwFgPid);
+  wchar_t wszFgClass [64] = { };
+  GetClassNameW (hWndFg, wszFgClass, 63);
+
+  dll_log->Log ( L"[FocusDiag] %-24ws hWnd=%p wp=%llx lp=%llx | game=%p active=%d | fg=%p pid=%u tid=%u class='%ws' | tid=%x caller=%ws",
+                   wszWhat, hWnd, (unsigned long long)wParam, (unsigned long long)lParam,
+                   game_window.hWnd, game_window.active ? 1 : 0,
+                   hWndFg, dwFgPid, dwFgTid, wszFgClass,
+                   GetCurrentThreadId (), SK_GetCallerName (pCaller).c_str () );
+}
+
 void
 ActivateWindow ( HWND hWnd,
                  bool active,
@@ -1267,6 +1284,9 @@ ActivateWindow ( HWND hWnd,
 
   const bool state_changed =
          (hwnd_was_active != active && is_game_window ());
+
+  SK_FocusDiag ( state_changed ? L"ActivateWindow (chg)" : L"ActivateWindow",
+                   hWnd, active, (LPARAM)hWndDeactivated, _ReturnAddress () );
   if ( game_window.active != active && is_game_window ())
        game_window.active  = active;
 
@@ -1356,6 +1376,7 @@ ActivateWindow ( HWND hWnd,
                  hWndFocus != game_window.hWnd &&
         (is_game_window () && game_window.active))
     {
+      SK_FocusDiag (L"ActivateWindow->hWndFocus", hWndFocus, 0, 0, _ReturnAddress ());
       BringWindowToTop    (hWndFocus);
       SetForegroundWindow (hWndFocus);
       SK_SetActiveWindow  (hWndFocus);
@@ -5536,6 +5557,7 @@ HWND
 WINAPI
 SK_SetActiveWindow (HWND hWnd)
 {
+  SK_FocusDiag (L"SK_SetActiveWindow", hWnd, 0, 0, _ReturnAddress ());
   HWND
     hWndRet =
       SetActiveWindow_Original != nullptr ?
@@ -5610,6 +5632,7 @@ BOOL
 WINAPI
 BringWindowToTop_Detour (HWND hWnd)
 {
+  SK_FocusDiag (L"BringWindowToTop", hWnd, 0, 0, _ReturnAddress ());
   SK_LOG_FIRST_CALL;
 
   return
@@ -5621,6 +5644,8 @@ WINAPI
 SetForegroundWindow_Detour (HWND hWnd)
 {
   SK_LOG_FIRST_CALL;
+
+  SK_FocusDiag (L"SetForegroundWindow", hWnd, 0, 0, _ReturnAddress ());
 
   // Fix problems with Crimson Desert bringing itself to the foreground constantly
   //   when using background rendering
@@ -5719,6 +5744,7 @@ HWND
 WINAPI
 SK_RealizeForegroundWindow (HWND hWndForeground)
 {
+  SK_FocusDiag (L"RealizeForegroundWindow", hWndForeground, 0, 0, _ReturnAddress ());
   HWND hWndOrig =
     SK_GetForegroundWindow ();
 
@@ -6631,6 +6657,10 @@ SK_DetourWindowProc ( _In_  HWND   hWnd,
     case WM_ACTIVATE:
     case WM_NCACTIVATE:
     {
+      SK_FocusDiag ( uMsg == WM_ACTIVATEAPP ? L"WM_ACTIVATEAPP" :
+                     uMsg == WM_ACTIVATE    ? L"WM_ACTIVATE"    :
+                                              L"WM_NCACTIVATE", hWnd, wParam, lParam, _ReturnAddress () );
+
       if (  uMsg == WM_NCACTIVATE ||
             uMsg == WM_ACTIVATEAPP   )
       {
@@ -9609,8 +9639,12 @@ bool SK_Window_OnFocusChange (HWND hWndNewTarget, HWND hWndOld)
       );
     }
 
+    if (bOrigTopMost != bTopMost)
+      SK_FocusDiag (bTopMost ? L"OnFocusChange TopMost=1" : L"OnFocusChange TopMost=0", game_window.hWnd, 0, 0, _ReturnAddress ());
+
     if (hWndNewTop != nullptr)
     {
+      SK_FocusDiag (L"OnFocusChange NewTop", hWndNewTop, 0, 0, _ReturnAddress ());
     //dll_log->Log (L"SK_Window_OnFocusChange: BringWindowToTop (hWndNewTop)");
       BringWindowToTop (hWndNewTop);
     }
