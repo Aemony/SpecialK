@@ -3666,7 +3666,8 @@ SK_SetWindowStyleEx ( DWORD_PTR            dwStyleEx_ptr,
            (dwStyleEx_ptr & 0xFFFFFFFF);
 
   // Minimal sane set of extended window styles for sane rendering
-  dwStyleEx |=    WS_EX_APPWINDOW;
+  // [FocusDiag] TEST: leave the game's extended style alone
+  //dwStyleEx |=    WS_EX_APPWINDOW;
   //dwStyleEx &= ~( WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYOUTRTL |
   //                WS_EX_RIGHT      | WS_EX_RTLREADING  | WS_EX_TOOLWINDOW );
 
@@ -3674,7 +3675,7 @@ SK_SetWindowStyleEx ( DWORD_PTR            dwStyleEx_ptr,
     dwStyleEx &= ~( WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE );
 
   if (config.window.allow_drag_n_drop)
-    dwStyleEx |= WS_EX_ACCEPTFILES;
+  { /* [FocusDiag] TEST: dwStyleEx |= WS_EX_ACCEPTFILES; */ }
 
   game_window.actual.style_ex = DWORD_PTR (dwStyleEx);
 
