@@ -5197,6 +5197,16 @@ GetMessageA_Detour (LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterM
 {
   SK_LOG_FIRST_CALL
 
+  // [FocusDiag] TEST: Use the real GetMessageA while SK is not shutting down.
+  //   The PeekMessage + MsgWaitForMultipleObjectsEx emulation below was seen
+  //     never waking after a focus change (Mirror's Edge Catalyst + DXVK).
+  if ( GetMessageA_Original != nullptr &&
+       WaitForSingleObject (__SK_DLL_TeardownEvent, 0) != WAIT_OBJECT_0 )
+  {
+    return
+      GetMessageA_Original (lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+  }
+
   DWORD dwWait = WAIT_TIMEOUT;
   MSG      msg = { };
 
@@ -5275,6 +5285,16 @@ WINAPI
 GetMessageW_Detour (LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax)
 {
   SK_LOG_FIRST_CALL
+
+  // [FocusDiag] TEST: Use the real GetMessageW while SK is not shutting down.
+  //   The PeekMessage + MsgWaitForMultipleObjectsEx emulation below was seen
+  //     never waking after a focus change (Mirror's Edge Catalyst + DXVK).
+  if ( GetMessageW_Original != nullptr &&
+       WaitForSingleObject (__SK_DLL_TeardownEvent, 0) != WAIT_OBJECT_0 )
+  {
+    return
+      GetMessageW_Original (lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+  }
 
   DWORD dwWait = WAIT_TIMEOUT;
   MSG      msg = { };
