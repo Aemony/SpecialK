@@ -2004,6 +2004,7 @@ enum class SK_GAME_ID
   CONTROL_Resonant,             // CONTROLResonant.exe
   Helldivers2,                  // Helldivers2.exe
   EarthDefenseForce41,          // EDF41.exe
+  CallOfDuty_InfiniteWarfare,   // iw7_ship.exe
 
   UNKNOWN_GAME               = 0xffff
 };
