@@ -5940,16 +5940,6 @@ SK_DetourWindowProc ( _In_  HWND   hWnd,
                       _In_  WPARAM wParam,
                       _In_  LPARAM lParam )
 {
-  // [FocusDiag] TEST: Pass every message straight to the game's own window
-  //   procedure, so none of SK's window message handling runs.
-  if (uMsg == WM_ACTIVATE || uMsg == WM_ACTIVATEAPP || uMsg == WM_NCACTIVATE)
-    SK_FocusDiag ( uMsg == WM_ACTIVATEAPP ? L"PASS WM_ACTIVATEAPP" :
-                   uMsg == WM_ACTIVATE    ? L"PASS WM_ACTIVATE"    :
-                                            L"PASS WM_NCACTIVATE", hWnd, wParam, lParam, _ReturnAddress () );
-
-  return
-    SK_COMPAT_SafeCallProc (&game_window, hWnd, uMsg, wParam, lParam);
-
   if (SK_GetFramesDrawn () > 5 && game_window.hWnd == hWnd)
   {
     void SK_ImGui_InitDragAndDrop (void);
