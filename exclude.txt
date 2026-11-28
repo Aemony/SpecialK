@@ -8,5 +8,6 @@
 
 main
 dev
+diag*
 release*
 pre-release*
