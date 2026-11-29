@@ -163,6 +163,7 @@ To fix a conflict:
 | `fix/winevent-hook-on-window-thread` + `fix/yakuza-kiwami` | `src/window.cpp`, start of `SK_DetourWindowProc` | Keep both: the deferred WinEvent hook install, then the Yakuza `WM_SIZE` filter |
 | `fix/edf41-radial-menu-click` + `fix/pop-2008-hdr-startup-crash` | `include/SpecialK/config.h` (`SK_GAME_ID`), `src/config.cpp` (exe → game ID table) | Keep both new game IDs, EDF41 first (with a comma added after its table entry) |
 | `fix/edf41-radial-menu-click` + `fix/iw7-copy-protection` + `fix/pop-2008-hdr-startup-crash` | `include/SpecialK/config.h` (`SK_GAME_ID`), `src/config.cpp` (exe → game ID table) | Keep all three new game IDs in the order EDF41, IW7, PoP 2008 (with commas added after the EDF41 and IW7 table entries). Recorded twice: once for the IW7 merge, and once for the PoP 2008 merge on top of it |
+| `fix/edf41-radial-menu-click` + `fix/iw7-copy-protection` + `fix/pop-2008-hdr-startup-crash` + `fix/wot-typed-backbuffer` | `include/SpecialK/config.h` (`SK_GAME_ID`), `src/config.cpp` (exe → game ID table) | Keep all four new game IDs, World of Tanks last (with a comma added after the PoP 2008 table entry) |
 | `feat/d3d9-texmod` + `improve/d3d9-skip-dxgi-hooks` | `src/diagnostics/load_library.cpp`, `SK_TraceLoadLibrary` before the `hCallingMod != SK_GetDLL ()` block | Keep both: the `SK_D3D9_HookD3DX9 (true)` call, then the DXGI application-load check |
 
 When resolving by hand on Windows, edit with something that keeps the files'
