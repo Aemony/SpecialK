@@ -11,3 +11,4 @@ dev
 diag*
 release*
 pre-release*
+fix/mwaitx-probe # superseded by fix/mwaitx-continue-handler
