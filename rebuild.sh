@@ -83,6 +83,51 @@ fi
 mkdir -p "$git_dir/rr-cache"
 if [ -d "$here/rr-cache" ]; then cp -R "$here/rr-cache/." "$git_dir/rr-cache/"; fi
 
+# --- Overlap check ---------------------------------------------------------------
+# Git merges identical changes from two branches without a conflict, so the same
+# fix committed to both goes unnoticed. It does show in the merge: it changes fewer
+# lines than the branch itself does. Only warns, because the merged result is fine.
+
+# Prints "<+ or -><text>" for every changed line from $1 to $2 in file $3, sorted.
+# Blank lines don't count: conflict resolutions often share one.
+changed_lines () {
+  git diff --no-ext-diff --no-color --no-renames -U0 "$1" "$2" -- ":(top,literal)$3" |
+    tr -d '\r' |
+    awk '/^diff --git /{h=0} /^@@ /{h=1; next} h && /^[-+][ \t]*[^ \t]/' |
+    LC_ALL=C sort
+}
+
+# Call right after merging branch $1.
+check_overlap () {
+  local ref="refs/remotes/origin/$1" base file m other own merged missing common with="" files="" lines=""
+  base=$(git merge-base HEAD^1 "$ref")
+
+  while IFS= read -r -d '' file; do
+    own=$(changed_lines "$base" "$ref" "$file")
+    merged=$(changed_lines HEAD^1 HEAD "$file")
+    # Compare counts: a resolution may reword a line (like the comma after the last
+    # entry of a table), which is not an overlap.
+    [ "$(grep -c . <<< "$merged")" -lt "$(grep -c . <<< "$own")" ] || continue
+    missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$own") <(printf '%s\n' "$merged"))
+    files+=" $file"
+    lines+="  # $file"$'\n'"$(sed 's/^/  /' <<< "$missing")"$'\n'
+
+    # Which of the branches merged before this one change those lines too?
+    while read -r m; do
+      common=$(LC_ALL=C comm -12 <(changed_lines "$m^1" "$m" "$file") <(printf '%s\n' "$missing"))
+      [ -n "$common" ] || continue
+      other=$(git log -1 --format=%s "$m")
+      other=${other#"Merge branch '"}; other=${other%"' into $TARGET"}
+      case "$with " in *" $other "*) ;; *) with+=" $other" ;; esac
+    done < <(git rev-list --first-parent --merges "$upstream_ref..HEAD^1")
+  done < <(git diff --no-renames --name-only -z "$base" "$ref")
+
+  [ -n "$files" ] || return 0
+  [ -n "$with" ] || with=" upstream $UPSTREAM_BRANCH"
+  echo "::warning title=Overlapping branches::$1 makes changes that were already there in:$files (probably from:$with)"
+  overlaps+="- \`$1\`, probably shared with:$with"$'\n\n'"  \`\`\`diff"$'\n'"$lines"$'  ```\n'
+}
+
 # --- Merge ---------------------------------------------------------------------
 wt=$(mktemp -d)
 git -C "$here" worktree add -q --detach "$wt" "refs/remotes/upstream/$UPSTREAM_BRANCH"
@@ -98,6 +143,7 @@ summary "Base: \`$UPSTREAM_BRANCH\` of $UPSTREAM_URL at \`$(git rev-parse --shor
 summary ""
 
 upstream_ref="refs/remotes/upstream/$UPSTREAM_BRANCH"
+overlaps=""
 for b in "${branches[@]}"; do
   # A branch that's already merged has nothing left to add: git would report
   # "Already up to date" without a merge commit, so it wouldn't be in combined's
@@ -115,14 +161,14 @@ for b in "${branches[@]}"; do
 
   echo "::group::Merge $b"
   if gitr merge --no-ff --no-edit -m "Merge branch '$b' into $TARGET" "refs/remotes/origin/$b"; then
-    echo "::endgroup::"; summary "- ✅ \`$b\`"; continue
+    echo "::endgroup::"; summary "- ✅ \`$b\`"; check_overlap "$b"; continue
   fi
 
   unresolved=$(git diff --name-only --diff-filter=U)
   if [ -z "$unresolved" ]; then
     echo "All conflicts resolved from rr-cache"
     gitr commit -q --no-edit
-    echo "::endgroup::"; summary "- ✅ \`$b\` (conflict resolved from rr-cache)"; continue
+    echo "::endgroup::"; summary "- ✅ \`$b\` (conflict resolved from rr-cache)"; check_overlap "$b"; continue
   fi
   echo "::endgroup::"
 
@@ -144,6 +190,14 @@ EOF
   fi
   exit 1
 done
+
+if [ -n "$overlaps" ]; then
+  summary ""
+  summary "### ⚠️ Overlapping branches"
+  summary "These branches make changes that were already there when they were merged:"
+  summary ""
+  summary "$overlaps"
+fi
 
 # --- Save resolutions (only ones with a recorded result) -------------------------
 for d in "$git_dir"/rr-cache/*/; do

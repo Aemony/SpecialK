@@ -128,6 +128,19 @@ Keep in mind that every branch you push gets merged. A branch that conflicts
 with another one, or doesn't compile, fails the run until you exclude it or
 fix it, and `combined` keeps its last good state in the meantime.
 
+## Overlapping branches
+
+Two branches that make the *same* change (such as one fix committed to both)
+don't conflict: git keeps a single copy and moves on. After each merge, the run
+therefore compares what the branch changes with what the merge contributed. If
+some of the branch's lines were already there, it shows a warning, and the
+summary lists those lines and the branches they probably came from. The run
+doesn't fail, because `combined` itself is fine.
+
+Usually one of the branches should absorb the other. Delete the other one or
+add it to `exclude.txt`. Blank lines are ignored, and different code for the
+same bug isn't detected.
+
 ## Merge conflicts
 
 Known conflicts are resolved automatically from [`rr-cache/`](rr-cache), using
