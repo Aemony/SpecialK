@@ -22,13 +22,12 @@ on:
         required: false
         default: combined
       branch:
-        description: 'Branch of the SpecialKO repos below (a repo field overrides it)'
+        description: 'Branch of the SpecialKO repos below (a repo field overrides it). pre-release matches the official Discord installer'
         type: choice
         options:
-          - release
           - pre-release
-          - main
-        default: release
+          - release
+        default: pre-release
       skif_ref:
         description: 'SpecialKO/SKIF branch, tag or full SHA (blank = the branch picked above)'
         required: false

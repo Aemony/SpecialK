@@ -116,7 +116,8 @@ SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
    ([`build-installer.yml`](.github/workflows/build-installer.yml)). Builds
    `combined` (or the branch, tag or commit in *specialk_ref*) with the same
    Frosted K stamp as above, plus SKIF, SKIFsvc, SKIV and XInput_HID from
-   SpecialKO's `release` branch (or `pre-release`/`main`, or per-repo refs),
+   SpecialKO's `pre-release` branch, like the official Discord installer (or
+   `release`, or per-repo refs),
    and compiles SpecialKO/Installer's `SpecialK.iss`. The installer is named
    `FrostedK_<version>_<sha8>.exe`, so it can never collide with an official
    `SpecialK_<version>.exe`, on the CDN or in SKIF's download folder. It is
