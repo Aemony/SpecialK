@@ -1,0 +1,638 @@
+name: Build Frosted K installer
+
+# Builds a full Special K installer whose Special K is Frosted K: this
+# repository's "combined" branch, stamped exactly like "Rebuild Frosted K"
+# stamps its DLLs. SKIF, SKIFsvc, SKIV, XInput_HID and the installer script
+# come from SpecialKO, as in the official installer.
+#
+#   resolve ──► build (9 parallel jobs) ──► package
+#
+# The result is published to this repository's Releases as
+# frostedk-installer-<sha8> (never marked as the latest release, so the
+# DLL-only Frosted K releases stay "latest"). "Publish Frosted K installer to
+# CDN" then lists it on the Frosted K update channel.
+#
+# Ported from SpecialKO/SpecialK-Releases' "Build Special K installer".
+
+on:
+  workflow_dispatch:
+    inputs:
+      specialk_ref:
+        description: 'Special K: branch, tag or full SHA of THIS repository'
+        required: false
+        default: combined
+      branch:
+        description: 'Branch of the SpecialKO repos below (a repo field overrides it)'
+        type: choice
+        options:
+          - release
+          - pre-release
+          - main
+        default: release
+      skif_ref:
+        description: 'SpecialKO/SKIF branch, tag or full SHA (blank = the branch picked above)'
+        required: false
+        default: ''
+      skifsvc_ref:
+        description: 'SpecialKO/SKIFsvc branch, tag or full SHA (blank = the branch picked above)'
+        required: false
+        default: ''
+      skiv_ref:
+        description: 'SpecialKO/SKIV branch, tag or full SHA (blank = the branch picked above)'
+        required: false
+        default: ''
+      xinput_hid_ref:
+        description: 'SpecialKO/XInput_HID branch, tag or full SHA (blank = the branch picked above)'
+        required: false
+        default: ''
+      installer_ref:
+        description: 'SpecialKO/Installer branch, tag or full SHA (blank = the branch picked above)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # needed to create releases / upload release assets
+
+concurrency:
+  group: build-installer
+  cancel-in-progress: false
+
+env:
+  # Keep these in step with rebuild-combined.yml
+  PRODUCT: Frosted K                 # DLL version string and release titles
+  SLUG: FrostedK                     # file names
+  TAG_PREFIX: frostedk-installer     # release tags: frostedk-installer-<sha8>
+  TARGET: combined
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Resolve every repo's ref to an exact commit SHA
+  # ---------------------------------------------------------------------------
+  resolve:
+    name: Resolve commits
+    runs-on: ubuntu-latest
+    outputs:
+      shas: ${{ steps.resolve.outputs.shas }}
+    steps:
+      - name: Resolve refs
+        id: resolve
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ inputs.branch }}
+          SPECIALK_REPO:  ${{ github.repository }}
+          SPECIALK_REF:   ${{ inputs.specialk_ref }}
+          SKIF_REF:       ${{ inputs.skif_ref }}
+          SKIFSVC_REF:    ${{ inputs.skifsvc_ref }}
+          SKIV_REF:       ${{ inputs.skiv_ref }}
+          XINPUT_HID_REF: ${{ inputs.xinput_hid_ref }}
+          INSTALLER_REF:  ${{ inputs.installer_ref }}
+        run: |
+          set -euo pipefail
+
+          # Resolve a branch, tag or full SHA (blank = $DEFAULT_BRANCH) to a commit SHA
+          resolve() {
+            local repo="$1" ref="$2" url="https://github.com/$1.git" out sha
+            if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then echo "$ref"; return 0; fi
+            if [[ -z "$ref" ]]; then
+              sha=$(git ls-remote "$url" "refs/heads/$DEFAULT_BRANCH" | awk '{print $1}')
+              if [[ -z "$sha" ]]; then
+                echo "::error::$repo has no '$DEFAULT_BRANCH' branch. Create it, or enter a branch, tag or commit for $repo when starting the run." >&2
+                return 1
+              fi
+            else
+              out=$(git ls-remote "$url" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")
+              sha=$(awk -v r="refs/heads/$ref"    '$2==r{print $1}' <<<"$out")
+              [[ -n "$sha" ]] || sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")  # annotated tag -> commit
+              [[ -n "$sha" ]] || sha=$(awk -v r="refs/tags/$ref"    '$2==r{print $1}' <<<"$out")  # lightweight tag
+            fi
+            if [[ -z "$sha" ]]; then
+              echo "::error::Could not resolve '$ref' in $repo. Use a branch, a tag, or a full 40-character commit SHA." >&2
+              return 1
+            fi
+            echo "$sha"
+          }
+
+          # Resolve all repos before failing, so every problem is reported in one run
+          failed=0
+          specialk=$(resolve  "$SPECIALK_REPO"      "${SPECIALK_REF:-$TARGET}") || failed=1
+          skif=$(resolve      SpecialKO/SKIF        "$SKIF_REF")       || failed=1
+          skifsvc=$(resolve   SpecialKO/SKIFsvc     "$SKIFSVC_REF")    || failed=1
+          skiv=$(resolve      SpecialKO/SKIV        "$SKIV_REF")       || failed=1
+          xinput=$(resolve    SpecialKO/XInput_HID  "$XINPUT_HID_REF") || failed=1
+          installer=$(resolve SpecialKO/Installer   "$INSTALLER_REF")  || failed=1
+          (( failed == 0 )) || exit 1
+
+          shas=$(jq -cn \
+            --arg SpecialK "$specialk" --arg SKIF "$skif" --arg SKIFsvc "$skifsvc" \
+            --arg SKIV "$skiv" --arg XInput_HID "$xinput" --arg Installer "$installer" \
+            '{SpecialK:$SpecialK, SKIF:$SKIF, SKIFsvc:$SKIFsvc, SKIV:$SKIV, XInput_HID:$XInput_HID, Installer:$Installer}')
+          echo "shas=$shas" >> "$GITHUB_OUTPUT"
+          jq . <<<"$shas"
+
+  # ---------------------------------------------------------------------------
+  # 2) Build every project/architecture combination in parallel
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.name }} (${{ matrix.platform }})
+    needs: resolve
+    runs-on: windows-2022
+    strategy:
+      # Let every job finish so one failure doesn't cancel (and mask) the others
+      fail-fast: false
+      matrix:
+        include:
+          # Frosted K, from this repository. It writes its output to %USERPROFILE%\Documents\My Mods\SpecialK
+          - { name: SpecialK,   repo: '',                   sln: SpecialK.sln,   platform: x64,   nuget: false, out_in_mymods: true,  stamp: true, output: SpecialK64.dll, symbols: SpecialK64.pdb }
+          - { name: SpecialK,   repo: '',                   sln: SpecialK.sln,   platform: Win32, nuget: false, out_in_mymods: true,  stamp: true, output: SpecialK32.dll, symbols: SpecialK32.pdb }
+          - { name: SKIF,       repo: SpecialKO/SKIF,       sln: SKIF.sln,       platform: x64,   nuget: true,  out_in_mymods: false, output: SKIF.exe,       symbols: SKIF.pdb }
+          - { name: SKIF,       repo: SpecialKO/SKIF,       sln: SKIF.sln,       platform: Win32, nuget: true,  out_in_mymods: false, output: SKIF32.exe,     symbols: SKIF32.pdb }
+          # SKIFsvc.sln names its 32-bit platform "x86"
+          - { name: SKIFsvc,    repo: SpecialKO/SKIFsvc,    sln: SKIFsvc.sln,    platform: x64,   nuget: true,  out_in_mymods: false, output: SKIFsvc64.exe,  symbols: SKIFsvc64.pdb }
+          - { name: SKIFsvc,    repo: SpecialKO/SKIFsvc,    sln: SKIFsvc.sln,    platform: x86,   nuget: true,  out_in_mymods: false, output: SKIFsvc32.exe,  symbols: SKIFsvc32.pdb }
+          - { name: SKIV,       repo: SpecialKO/SKIV,       sln: SKIV.sln,       platform: x64,   nuget: true,  out_in_mymods: false, output: SKIV.exe,       symbols: SKIV.pdb }
+          - { name: SKIV,       repo: SpecialKO/SKIV,       sln: SKIV.sln,       platform: Win32, nuget: true,  out_in_mymods: false, output: SKIV32.exe,     symbols: SKIV32.pdb }
+          # SpecialK.iss only installs XInput1_4.dll on 64-bit Windows. The project
+          # hardcodes OutDir to a developer's local path (redirected to .\Builds\),
+          # and its Release|x64 config doesn't generate debug symbols.
+          - { name: XInput_HID, repo: SpecialKO/XInput_HID, sln: XInput_HID.sln, platform: x64,   nuget: false, out_in_mymods: false, override_outdir: true, output: XInput1_4.dll, symbols: '' }
+
+    steps:
+      - name: Check out ${{ matrix.repo || github.repository }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo || github.repository }}
+          ref: ${{ fromJSON(needs.resolve.outputs.shas)[matrix.name] }}
+          submodules: recursive
+
+      # Same stamp as rebuild-combined.yml, so the installed DLLs report e.g.
+      #   26.11.26 (Frosted K 491bf1c7)
+      # and the repository.json entry is named exactly that. Only the working
+      # copy is changed. See that workflow for why the suffix has no dot.
+      - name: Stamp the version as ${{ env.PRODUCT }}
+        if: matrix.stamp
+        shell: pwsh
+        env:
+          SHA: ${{ fromJSON(needs.resolve.outputs.shas).SpecialK }}
+        run: |
+          $Utf8Bom = [Text.UTF8Encoding]::new($true)
+          $Suffix  = " ($env:PRODUCT $($env:SHA.Substring(0, 8)))"
+
+          $File = 'include\SpecialK\DLL_VERSION.H'
+          $Text = [IO.File]::ReadAllText($File)
+          $Rx   = [regex]'(?m)^(#define[ \t]+SK_VERSION_STR_A[ \t]+.*?)[ \t]*(\r?)$'
+          $Hits = $Rx.Matches($Text).Count
+          if ($Hits -eq 0) { throw "No '#define SK_VERSION_STR_A' found in $File; upstream changed how the version is defined." }
+          $Text = $Rx.Replace($Text, { param($m) "$($m.Groups[1].Value) `"$Suffix`"$($m.Groups[2].Value)" })
+          [IO.File]::WriteAllText($File, $Text, $Utf8Bom)
+          Write-Host "Stamped $Hits definition(s) in ${File}:"
+          Select-String -Path $File -Pattern 'SK_VERSION_STR_A' | ForEach-Object { Write-Host "  $($_.Line)" }
+
+          $File = 'resource\Resource.rc'
+          $Text = [IO.File]::ReadAllText($File)
+          $Old  = '"Special K Modding System"'
+          if ($Text.Contains($Old)) {
+            $Text = $Text.Replace($Old, "`"Special K Modding System ($env:PRODUCT)`"")
+            [IO.File]::WriteAllText($File, $Text, $Utf8Bom)
+            Write-Host "Updated FileDescription in $File"
+          } else {
+            Write-Host "::warning::FileDescription $Old not found in $File; left as is."
+          }
+
+      - uses: SpecialKO/GA-setup-cpp-n20@master
+
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Restore NuGet packages
+        if: matrix.nuget
+        run: nuget restore ${{ matrix.sln }}
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $extra = @()
+          if ('${{ matrix.override_outdir }}' -eq 'true') { $extra += "-p:OutDir=$PWD\Builds\" }
+          msbuild ${{ matrix.sln }} -p:Configuration="Release" -p:Platform="${{ matrix.platform }}" -m @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect build output
+        shell: pwsh
+        run: |
+          $outDir = if ('${{ matrix.out_in_mymods }}' -eq 'true') {
+            Join-Path $env:USERPROFILE 'Documents\My Mods\SpecialK'
+          } else {
+            Join-Path $PWD 'Builds'
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\symbols" | Out-Null
+
+          $src = Join-Path $outDir '${{ matrix.output }}'
+          if (-not (Test-Path $src)) { throw "Expected build output not found: $src" }
+          Copy-Item $src "$stage\bin\"
+          Write-Host ("{0,-16} {1}" -f '${{ matrix.output }}', (Get-Item $src).VersionInfo.ProductVersion)
+
+          if ('${{ matrix.symbols }}') {
+            $pdb = Join-Path $outDir '${{ matrix.symbols }}'
+            if (Test-Path $pdb) { Copy-Item $pdb "$stage\symbols\" }
+            else { Write-Warning "Debug symbols not found: $pdb" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/stage/bin/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.symbols != ''
+        with:
+          name: symbols-${{ matrix.name }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/stage/symbols/*
+          if-no-files-found: warn
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 3) Assemble Source\, compile SpecialK.iss, publish the release
+  # ---------------------------------------------------------------------------
+  package:
+    name: Package installer & publish release
+    needs: [resolve, build]
+    runs-on: windows-2022
+    env:
+      # SpecialK.iss uses WizardStyle "hidebevels", which needs Inno Setup 6.7.0+
+      INNO_MIN_VERSION: '6.7.0'
+      SHAS: ${{ needs.resolve.outputs.shas }}
+      SK_SHA: ${{ fromJSON(needs.resolve.outputs.shas).SpecialK }}
+
+    steps:
+      - name: Check out SpecialKO/Installer
+        uses: actions/checkout@v4
+        with:
+          repository: SpecialKO/Installer
+          ref: ${{ fromJSON(needs.resolve.outputs.shas).Installer }}
+          path: Installer
+
+      # CHANGELOG.txt for the release notes, plus enough history to list the
+      # branches merged into combined (no file contents beyond CHANGELOG.txt)
+      - name: Check out Frosted K's CHANGELOG.txt and history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ fromJSON(needs.resolve.outputs.shas).SpecialK }}
+          path: SpecialK
+          fetch-depth: 200
+          filter: blob:none
+          sparse-checkout: CHANGELOG.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Check out SKIF's CHANGELOG.txt
+        uses: actions/checkout@v4
+        with:
+          repository: SpecialKO/SKIF
+          ref: ${{ fromJSON(needs.resolve.outputs.shas).SKIF }}
+          path: SKIF
+          sparse-checkout: CHANGELOG.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Check out SKIV's CHANGELOG.txt
+        uses: actions/checkout@v4
+        with:
+          repository: SpecialKO/SKIV
+          ref: ${{ fromJSON(needs.resolve.outputs.shas).SKIV }}
+          path: SKIV
+          sparse-checkout: CHANGELOG.txt
+          sparse-checkout-cone-mode: false
+
+      # This branch, for .github/scripts
+      - name: Check out workflow scripts
+        uses: actions/checkout@v4
+        with:
+          path: automation
+
+      - name: Download build outputs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: artifacts/bin
+          merge-multiple: true
+
+      - name: Download debug symbols
+        uses: actions/download-artifact@v4
+        with:
+          pattern: symbols-*
+          path: artifacts/symbols
+          merge-multiple: true
+
+      - name: Assemble Source folder
+        shell: pwsh
+        run: |
+          # Installer\Source already contains Assets, Global, ReadMe and Version
+          # from the SpecialKO/Installer repo; add the binaries and empty dirs.
+          $src = Resolve-Path 'Installer\Source'
+          $bin = Resolve-Path 'artifacts\bin'
+
+          New-Item -ItemType Directory -Force -Path "$src\Servlet" | Out-Null
+          foreach ($f in 'SKIF.exe','SKIF32.exe','SKIV.exe','SKIV32.exe','SpecialK32.dll','SpecialK64.dll','XInput1_4.dll') {
+            Copy-Item "$bin\$f" "$src\$f" -Force
+          }
+          foreach ($f in 'SKIFsvc32.exe','SKIFsvc64.exe') {
+            Copy-Item "$bin\$f" "$src\Servlet\$f" -Force
+          }
+
+          # Empty folders (git does not track these). The .iss copies Source\*
+          # with "createallsubdirs", so empty folders are carried into the installer.
+          foreach ($d in 'Profiles',
+                         'PlugIns\ThirdParty\Image Codecs',
+                         'PlugIns\ThirdParty\NVIDIA',
+                         'PlugIns\ThirdParty\ReShade',
+                         'PlugIns\ThirdParty\Steamworks') {
+            New-Item -ItemType Directory -Force -Path (Join-Path $src $d) | Out-Null
+          }
+
+          # Verify the expected layout
+          $expectedFiles = @(
+            'SKIF.exe','SKIF32.exe','SKIV.exe','SKIV32.exe','SpecialK32.dll','SpecialK64.dll','XInput1_4.dll',
+            'Assets\lc_user.json',
+            'Global\blacklist.ini','Global\default_SpecialK.ini','Global\whitelist.ini',
+            'ReadMe\cvars.txt','ReadMe\setup.txt',
+            'Servlet\SKIFsvc32.exe','Servlet\SKIFsvc64.exe',
+            'Version\installed.ini','Version\repository.ini'
+          )
+          $missing = $expectedFiles | Where-Object { -not (Test-Path (Join-Path $src $_) -PathType Leaf) }
+          if ($missing) { throw "Source folder is missing: $($missing -join ', ')" }
+
+          $actual = Get-ChildItem $src -Recurse -File | ForEach-Object { $_.FullName.Substring($src.Path.Length + 1) }
+          $extra  = $actual | Where-Object { $_ -notin $expectedFiles }
+          if ($extra) { Write-Warning "Source folder contains unexpected extra files: $($extra -join ', ')" }
+
+          Write-Host "Source folder layout:"
+          cmd /c tree /F "$src"
+
+      # The stamped ProductVersion ("26.11.26 (Frosted K 491bf1c7)") can't be
+      # used where SpecialK.iss needs a number or a file name, and the official
+      # file name SpecialK_<version>.exe would collide with the official
+      # installer on the CDN and in SKIF's download folder. Patch the working
+      # copy: numeric VersionInfoVersion, FrostedK_<version>_<sha8> file name.
+      - name: Adapt SpecialK.iss for ${{ env.PRODUCT }}
+        id: iss
+        shell: pwsh
+        run: |
+          $product = (Get-Item 'Installer\Source\SpecialK64.dll').VersionInfo.ProductVersion.Trim()
+          if ($product -notmatch '^(\d+(\.\d+)+)') { throw "Can't read a version number from SpecialK64.dll's ProductVersion '$product'" }
+          $num   = $Matches[1]
+          $sha8  = $env:SK_SHA.Substring(0, 8)
+          if ($product -notlike "*($env:PRODUCT $sha8)*") { throw "SpecialK64.dll reports '$product', which lacks the '$env:PRODUCT $sha8' stamp" }
+          $base  = "$($env:SLUG)_$($num)_$sha8"
+
+          $File = 'Installer\SpecialK.iss'
+          $Text = [IO.File]::ReadAllText($File)
+          $n1 = ([regex]'(?m)^(VersionInfoVersion\s*=\s*)\{#SpecialKVersion\}').Matches($Text).Count
+          $n2 = ([regex]'SpecialK_\{#SpecialKVersion\}').Matches($Text).Count
+          if ($n1 -ne 1 -or $n2 -lt 1) { throw "SpecialK.iss no longer looks as expected (VersionInfoVersion: $n1, SpecialK_{#SpecialKVersion}: $n2); update this step." }
+          $Text = ([regex]'(?m)^(VersionInfoVersion\s*=\s*)\{#SpecialKVersion\}').Replace($Text, "`${1}$num")
+          $Text = $Text.Replace('SpecialK_{#SpecialKVersion}', $base)
+          [IO.File]::WriteAllText($File, $Text, [Text.UTF8Encoding]::new($true))
+          Select-String -Path $File -Pattern 'VersionInfoVersion|OutputBaseFilename|VersionInfoOriginalFileName' | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+
+          "product=$product" >> $env:GITHUB_OUTPUT
+          "version=$num"     >> $env:GITHUB_OUTPUT
+          "sha8=$sha8"       >> $env:GITHUB_OUTPUT
+          "base=$base"       >> $env:GITHUB_OUTPUT
+
+      - name: Install Inno Setup
+        id: inno
+        shell: pwsh
+        run: |
+          # Inno Setup records its version and install folder in its uninstall
+          # registry key; ISCC.exe's own version resource doesn't report it reliably.
+          function Find-InnoSetup {
+            $keys = @(
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup *_is1'
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup *_is1'
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup *_is1'
+            )
+            $keys | ForEach-Object { Get-ItemProperty -Path $_ -ErrorAction SilentlyContinue } | ForEach-Object {
+              if (-not $_.InstallLocation -or -not $_.DisplayVersion) { return }
+              $iscc = Join-Path $_.InstallLocation 'ISCC.exe'
+              $ver  = [version]'0.0'
+              if ((Test-Path $iscc) -and [version]::TryParse(($_.DisplayVersion -replace '[^\d\.].*$', ''), [ref]$ver)) {
+                [pscustomobject]@{ Version = $ver; Iscc = $iscc }
+              }
+            } | Sort-Object Version -Descending | Select-Object -First 1
+          }
+
+          $min  = [version]$env:INNO_MIN_VERSION
+          $inno = Find-InnoSetup
+          if ($inno) { Write-Host "Found Inno Setup $($inno.Version) at $($inno.Iscc)" }
+          else       { Write-Host 'Inno Setup is not installed.' }
+
+          if (-not $inno -or $inno.Version -lt $min) {
+            Write-Host "Installing/upgrading Inno Setup (need $min or newer) via Chocolatey..."
+            choco upgrade innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco upgrade innosetup failed with exit code $LASTEXITCODE" }
+            $inno = Find-InnoSetup
+            if (-not $inno) { throw 'Inno Setup could not be found after installing it.' }
+            Write-Host "Now using Inno Setup $($inno.Version) at $($inno.Iscc)"
+          }
+
+          if ($inno.Version -lt $min) {
+            throw "Inno Setup $($inno.Version) is older than the required $min"
+          }
+          "iscc=$($inno.Iscc)" >> $env:GITHUB_OUTPUT
+
+      - name: Compile installer
+        shell: pwsh
+        working-directory: Installer
+        run: |
+          New-Item -ItemType Directory -Force -Path Builds | Out-Null
+          & '${{ steps.inno.outputs.iscc }}' /Q SpecialK.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem Builds
+
+      - name: Gather release metadata
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          PRODUCT_VERSION: ${{ steps.iss.outputs.product }}
+          SK: ${{ steps.iss.outputs.version }}
+          SHA8: ${{ steps.iss.outputs.sha8 }}
+          BASE: ${{ steps.iss.outputs.base }}
+        run: |
+          $src = 'Installer\Source'
+          function Get-Ver($path) {
+            $v = (Get-Item $path).VersionInfo.ProductVersion
+            if ([string]::IsNullOrWhiteSpace($v)) { 'unknown' } else { $v.Trim() }
+          }
+          $sk     = $env:SK
+          $skif   = Get-Ver "$src\SKIF.exe"
+          $svc    = Get-Ver "$src\Servlet\SKIFsvc64.exe"
+          $skiv   = Get-Ver "$src\SKIV.exe"
+          $xinput = Get-Ver "$src\XInput1_4.dll"
+          $tag    = "$($env:TAG_PREFIX)-$($env:SHA8)"
+
+          $installer = Get-Item "Installer\Builds\$($env:BASE).exe" -ErrorAction SilentlyContinue
+          if (-not $installer) { throw "Installer\Builds\$($env:BASE).exe was not produced" }
+
+          # Bundle debug symbols as a separate release asset
+          $symZip = Join-Path $env:RUNNER_TEMP "$($env:BASE)_debug_symbols.zip"
+          if (Get-ChildItem 'artifacts\symbols' -File -ErrorAction SilentlyContinue) {
+            Compress-Archive -Path 'artifacts\symbols\*' -DestinationPath $symZip -Force
+          } else { $symZip = '' }
+
+          # Recorded on the release: the next build compares with these
+          # versions, and "Publish Frosted K installer to CDN" reads
+          # product_version for the repository.json entry's name.
+          $buildInfo = Join-Path $env:RUNNER_TEMP 'build-info.json'
+          [ordered]@{
+            product         = $env:PRODUCT
+            product_version = $env:PRODUCT_VERSION
+            branch          = $env:BRANCH
+            versions        = [ordered]@{ SpecialK = $sk; SKIF = $skif; SKIFsvc = $svc; SKIV = $skiv; XInput_HID = $xinput }
+            commits         = $env:SHAS | ConvertFrom-Json
+          } | ConvertTo-Json -Depth 4 | Out-File $buildInfo -Encoding utf8NoBOM
+
+          # The previous Frosted K installer release built with the same
+          # SpecialKO branch: SKIF and SKIV changes since then go into the notes
+          $previous = Join-Path $env:RUNNER_TEMP 'previous-release.json'
+          python -I automation\.github\scripts\previous_release.py --repo '${{ github.repository }}' `
+            --branch $env:BRANCH --tag-prefix "$($env:TAG_PREFIX)-" --exclude-tag $tag --output $previous
+          if ($LASTEXITCODE -ne 0) { throw 'Could not look up the previous release' }
+
+          # Frosted K's own changes: the branches merged into combined, in order
+          $branches = @()
+          $c = $env:SK_SHA
+          while ($true) {
+            $subject = git -C SpecialK log -1 --format=%s $c
+            if ($LASTEXITCODE -ne 0 -or $subject -notmatch "^Merge branch '(.+)' into $([regex]::Escape($env:TARGET))$") { break }
+            $name = $Matches[1]
+            $tip  = git -C SpecialK rev-parse "$c^2"
+            $branches = ,[pscustomobject]@{ Name = $name; Tip = $tip; Subject = (git -C SpecialK log -1 --format=%s $tip) } + $branches
+            $c = git -C SpecialK rev-parse "$c^1"
+          }
+          $base = git -C SpecialK rev-parse $c
+          $baseSubject = git -C SpecialK log -1 --format=%s $c
+          $global:LASTEXITCODE = 0
+          if (-not $branches) { Write-Warning "No 'Merge branch ... into $($env:TARGET)' commits found at $($env:SHA8); is this really a $($env:TARGET) build?" }
+
+          $title = "$($env:PRODUCT) $sk ($($env:SHA8))"
+          $frosted = @("$title", ('-' * $title.Length),
+            "Special K $sk with these changes on top, which are not (or not yet)",
+            "part of official Special K builds:", "")
+          $frosted += $branches | ForEach-Object { " + $($_.Name): $($_.Subject)" }
+          $frosted = ($frosted -join "`n").TrimEnd()
+
+          # Release notes for SKIF's updater: Frosted K's changes, then this
+          # version's section of CHANGELOG.txt plus every SKIF/SKIV section
+          # since the previous release, attached as ReleaseNotes.txt so
+          # "Publish Frosted K installer to CDN" uses exactly these notes.
+          $notesAsset   = Join-Path $env:RUNNER_TEMP 'ReleaseNotes.txt'
+          $upstreamNotes = Join-Path $env:RUNNER_TEMP 'upstream-notes.txt'
+          $notesSummary = Join-Path $env:RUNNER_TEMP 'notes-summary.md'
+          python -I automation\.github\scripts\combine_changelogs.py `
+            --specialk SpecialK\CHANGELOG.txt $sk `
+            --component SKIF SKIF\CHANGELOG.txt $skif `
+            --component SKIV SKIV\CHANGELOG.txt $skiv `
+            --previous $previous --output $upstreamNotes --summary $notesSummary
+          if ($LASTEXITCODE -eq 0) {
+            $upstream = (Get-Content $upstreamNotes -Raw -Encoding utf8).TrimEnd()
+            # A lone Special K section has no heading of its own; give it one
+            if ($upstream -notmatch "^Special K $([regex]::Escape($sk))\r?\n-+") {
+              $h = "Special K $sk"; $upstream = "$h`n$('-' * $h.Length)`n$upstream"
+            }
+            Get-Content $notesSummary -Raw -Encoding utf8 >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            Write-Warning "No CHANGELOG.txt section for $sk; the release notes only list Frosted K's changes."
+            $upstream = ''
+          }
+          $global:LASTEXITCODE = 0
+          $text = if ($upstream) { "$frosted`n`n$upstream" } else { $frosted }
+          [IO.File]::WriteAllText($notesAsset, "$text`n", [Text.UTF8Encoding]::new($false))
+
+          $shas = $env:SHAS | ConvertFrom-Json
+          $commits = foreach ($p in 'SKIF','SKIFsvc','SKIV','XInput_HID','Installer') {
+            '- `SpecialKO/' + $p + '@' + $shas.$p + '`'
+          }
+          $branchList = ($branches | ForEach-Object {
+            "- [``$($_.Name)``](${{ github.server_url }}/${{ github.repository }}/commit/$($_.Tip)) @ ``$($_.Tip.Substring(0,8))``: $($_.Subject)"
+          }) -join "`n"
+
+          $notes = @"
+          Full Special K installer with **$($env:PRODUCT)** in place of Special K. SKIF, SKIFsvc, SKIV and XInput_HID are the official SpecialKO builds of ``$($env:BRANCH)``.
+
+          | Component  | Version |
+          |------------|---------|
+          | $($env:PRODUCT) | $($env:PRODUCT_VERSION) |
+          | SKIF       | $skif |
+          | SKIFsvc    | $svc |
+          | SKIV       | $skiv |
+          | XInput_HID | $xinput |
+
+          **$($env:PRODUCT):** [``$($env:TARGET)``](${{ github.server_url }}/${{ github.repository }}/commit/$($env:SK_SHA)) @ ``$($env:SHA8)``, based on SpecialKO/SpecialK @ ``$($base.Substring(0,8))``: $baseSubject
+
+          **Branches merged, in order:**
+
+          $branchList
+
+          **Release notes for SKIF's updater** (``ReleaseNotes.txt``):
+
+          ``````text
+          $text
+          ``````
+
+          **Other components built from:**
+          $($commits -join "`n")
+
+          Publish it to the $($env:PRODUCT) update channel with *Actions → Publish Frosted K installer to CDN* (tag ``$tag``).
+
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes | Out-File $notesFile -Encoding utf8
+
+          "version=$sk"                      >> $env:GITHUB_OUTPUT
+          "tag=$tag"                         >> $env:GITHUB_OUTPUT
+          "title=$title"                     >> $env:GITHUB_OUTPUT
+          "installer=$($installer.FullName)" >> $env:GITHUB_OUTPUT
+          "symbols=$symZip"                  >> $env:GITHUB_OUTPUT
+          "notes=$notesFile"                 >> $env:GITHUB_OUTPUT
+          "release_notes=$notesAsset"        >> $env:GITHUB_OUTPUT
+          "build_info=$buildInfo"            >> $env:GITHUB_OUTPUT
+
+      - name: Upload installer as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.iss.outputs.base }}_installer
+          path: ${{ steps.meta.outputs.installer }}
+          if-no-files-found: error
+
+      # Never "latest": that stays with the DLL-only releases of rebuild-combined.yml
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag    = '${{ steps.meta.outputs.tag }}'
+          $title  = '${{ steps.meta.outputs.title }} installer'
+          $assets = @('${{ steps.meta.outputs.installer }}', '${{ steps.meta.outputs.build_info }}', '${{ steps.meta.outputs.release_notes }}')
+          if ('${{ steps.meta.outputs.symbols }}') { $assets += '${{ steps.meta.outputs.symbols }}' }
+
+          gh release view $tag --repo '${{ github.repository }}' *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; replacing its assets and notes."
+            gh release upload $tag @assets --clobber --repo '${{ github.repository }}'
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+            gh release edit $tag --notes-file '${{ steps.meta.outputs.notes }}' --repo '${{ github.repository }}'
+          } else {
+            gh release create $tag @assets `
+              --repo '${{ github.repository }}' `
+              --target $env:SK_SHA `
+              --title $title `
+              --notes-file '${{ steps.meta.outputs.notes }}' `
+              --latest=false
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed' }
+          $url = gh release view $tag --repo '${{ github.repository }}' --json url --jq .url
+          "### 🚀 Released`n[$tag]($url)" >> $env:GITHUB_STEP_SUMMARY

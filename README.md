@@ -105,6 +105,47 @@ The tags keep each released `combined` commit available, even after `combined`
 itself has been rebuilt. Delete old releases and their tags whenever you like.
 Releases tagged `combined-<sha8>` are from before the Frosted K name.
 
+## Full installer and the SKIF update channel
+
+Two manual workflows, ported from
+[SpecialKO/SpecialK-Releases](https://github.com/SpecialKO/SpecialK-Releases),
+turn a build of `combined` into a full Special K installer and offer it in
+SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
+
+1. **Build Frosted K installer**
+   ([`build-installer.yml`](.github/workflows/build-installer.yml)). Builds
+   `combined` (or the branch, tag or commit in *specialk_ref*) with the same
+   Frosted K stamp as above, plus SKIF, SKIFsvc, SKIV and XInput_HID from
+   SpecialKO's `release` branch (or `pre-release`/`main`, or per-repo refs),
+   and compiles SpecialKO/Installer's `SpecialK.iss`. The installer is named
+   `FrostedK_<version>_<sha8>.exe`, so it can never collide with an official
+   `SpecialK_<version>.exe`, on the CDN or in SKIF's download folder. It is
+   released as `frostedk-installer-<sha8>`, which is never marked latest, with
+   `build-info.json` and `ReleaseNotes.txt` (the branches merged, then
+   Special K's changelog section and SKIF/SKIV changes since the previous
+   installer release).
+2. **Publish Frosted K installer to CDN**
+   ([`publish-cdn.yml`](.github/workflows/publish-cdn.yml)). Uploads that
+   installer to `sk-data.special-k.info/repository/` and adds it to the
+   shared `repository.json`, on the `Frosted K` channel only. The first
+   publish also adds the channel. *Dry run* is ticked by default; untick it
+   to actually publish. Leave *tag* blank for the newest installer release.
+
+   It needs the `DO_ACCESS_KEY`, `DO_SECRET_KEY`, `DO_SPACE_NAME` and
+   `DO_SPACE_REGION` secrets (repository or `cdn` environment), the same as
+   SpecialK-Releases uses. The workflow refuses any change to another
+   channel's entries, refuses to overwrite an installer already on the CDN,
+   and refuses to upload `repository.json` if it changed during the run.
+
+Each entry is named after the DLL's version string, e.g.
+`26.11.26 (Frosted K 491bf1c7)`, so every build is its own entry. SKIF
+compares only the numbers, though, so it treats a Frosted K build and the
+official build of the same Special K version as the same version: someone on
+official 26.11.26 who switches to the Frosted K channel isn't offered
+Frosted K 26.11.26. They can run the installer from the release, or wait for
+the next Special K version. The same applies between two Frosted K builds of
+one version.
+
 The fork's own *Builds* workflow does not run for `combined`, because pushes
 made by an Action never trigger other workflows.
 
