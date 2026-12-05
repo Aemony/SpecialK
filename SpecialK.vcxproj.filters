@@ -3410,6 +3410,9 @@
     <ClCompile Include="src\plugins\nier.cpp">
       <Filter>Source Files\Plugins</Filter>
     </ClCompile>
+    <ClCompile Include="src\plugins\nier_input.cpp">
+      <Filter>Source Files\Plugins</Filter>
+    </ClCompile>
     <ClCompile Include="src\input\xinput_hotplug.cpp">
       <Filter>Source Files\Backends\Input\XInput</Filter>
     </ClCompile>
