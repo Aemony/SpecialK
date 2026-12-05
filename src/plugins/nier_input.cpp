@@ -1,0 +1,2667 @@
+// This is an open source non-commercial project. Dear PVS-Studio, please check it.
+// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
+//
+// Copyright 2026  Special K contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sub license, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
+// NieR:Automata - Keyboard & Mouse input fixes (part of the FAR plug-in)
+//
+//  * Dedicated, rebindable Dodge key (and optionally no double-tap dodge)
+//  * (Disabled) Rebindable Self-Destruct key: the game already binds it on the keyboard as
+//      "B-Mode" (B by default, rebindable in its own key bindings)
+//  * Rebindable Taunt key (A2), and optionally no Hold-Light-Attack taunt
+//  * Rebindable Next / Previous Pod program keys (the game's own need Alt)
+//  * Optionally no Pod fire from Left + Right mouse button
+//  * Optionally no Reset Camera or auto-run from the middle mouse button
+//  * The mouse cursor appears in the middle of the window when menus show it
+//  * Optionally a custom mouse cursor (.cur / .ani) in place of the Windows arrow
+//  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
+//      artifacts on fast flicks) with a sensitivity slider
+//  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
+//
+// All code patches are installed once at start-up. Every patch branches into
+//   a stub that checks a flag, so toggling a setting only changes data, and
+//     with every setting off the stubs behave exactly like the original code.
+//
+
+#include <SpecialK/stdafx.h>
+
+#include <SpecialK/plugin/plugin_mgr.h>
+#include <SpecialK/plugin/nier.h>
+
+extern SK_LazyGlobal <sk::ParameterFactory> far_factory;
+extern iSK_INI*                             far_prefs;
+
+#define NIER_INPUT_SECTION L"FAR.Input"
+
+#ifndef __SK_SUBSYSTEM__
+#define __SK_SUBSYSTEM__ L"NieR Input"
+#endif
+
+namespace
+{
+
+//////////////////////////////////////////////////////////////////////////////
+// Tiny x86-64 code emitter for the stubs
+//////////////////////////////////////////////////////////////////////////////
+struct emitter_s
+{
+  uint8_t* p = nullptr;
+
+  void bytes (std::initializer_list <uint8_t> list)
+  {
+    for (auto b : list)
+      *p++ = b;
+  }
+
+  void i32 (int64_t v)
+  {
+    SK_ReleaseAssert (v >= INT32_MIN && v <= INT32_MAX);
+
+    const auto v32 =
+      static_cast <int32_t> (v);
+
+    memcpy (p, &v32, 4);
+            p +=      4;
+  }
+
+  // rel32 to an absolute target, measured from the end of this rel32
+  void rel32 (const volatile void* target)
+  {
+    i32 ( reinterpret_cast <intptr_t> (target) -
+         (reinterpret_cast <intptr_t> (p) + 4) );
+  }
+
+  // RIP-relative disp32; trailing = bytes of immediate following the disp32
+  void rip (const volatile void* target, int trailing = 0)
+  {
+    i32 ( reinterpret_cast <intptr_t> (target) -
+         (reinterpret_cast <intptr_t> (p) + 4 + trailing) );
+  }
+
+  void jmp  (const void* target)              { bytes ({ 0xE9 });             rel32 (target); }
+  void call (const void* target)              { bytes ({ 0xE8 });             rel32 (target); }
+  void jcc  (uint8_t cc, const void* target)  { bytes ({ 0x0F, static_cast <uint8_t> (0x80 | cc) }); rel32 (target); }
+
+  // Forward short jump, bound later
+  uint8_t* jcc8 (uint8_t cc)
+  {
+    bytes ({ static_cast <uint8_t> (0x70 | cc), 0x00 });
+    return p - 1;
+  }
+
+  // Forward near jump, bound later
+  uint8_t* jcc32 (uint8_t cc)
+  {
+    bytes ({ 0x0F, static_cast <uint8_t> (0x80 | cc) });
+    i32   (0);
+    return p - 4;
+  }
+
+  void bind8 (uint8_t* at)
+  {
+    const intptr_t d = p - (at + 1);
+    SK_ReleaseAssert (d >= INT8_MIN && d <= INT8_MAX);
+    *at = static_cast <uint8_t> (static_cast <int8_t> (d));
+  }
+
+  void bind32 (uint8_t* at)
+  {
+    const auto d =
+      static_cast <int32_t> (p - (at + 4));
+
+    memcpy (at, &d, 4);
+  }
+
+  // cmp byte ptr [rip+x], 0
+  void cmp_byte0 (const volatile void* x) { bytes ({ 0x80, 0x3D }); rip (x, 1); bytes ({ 0x00 }); }
+  // mov byte ptr [rip+x], 0
+  void clr_byte  (const volatile void* x) { bytes ({ 0xC6, 0x05 }); rip (x, 1); bytes ({ 0x00 }); }
+};
+
+constexpr uint8_t cc_b  = 0x2;
+constexpr uint8_t cc_e  = 0x4;
+constexpr uint8_t cc_ne = 0x5;
+constexpr uint8_t cc_be = 0x6;
+constexpr uint8_t cc_g  = 0xF;
+
+//////////////////////////////////////////////////////////////////////////////
+// Shared data, read by the stubs (lives in the near-allocated cave)
+//////////////////////////////////////////////////////////////////////////////
+struct alignas (16) cave_data_s
+{
+  float    camera_prev [4];        // desired eye - desired look-at, last frame
+  uint32_t sign_mask   [4];        // 0x80000000 x4
+  float    mouse_scale;            // 100 * sensitivity
+  float    deadzone;               // 200 (the game's camera stick deadzone)
+  void*    client_rect_fn;         // GetClientRect, called through by the cursor lock fix
+
+  volatile uint8_t dodge_held;     // Dodge key held
+  volatile uint8_t no_double_tap;  // Disable double-tap dodge
+  volatile uint8_t sd_held;        // Self-Destruct key held            (unused: see site_suicide)
+  volatile uint8_t sd_prev;        // Self-Destruct key held last frame (unused: see site_suicide)
+  volatile uint8_t camera_fix;     // Raw-input mouse camera
+  volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
+  volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
+  volatile uint8_t menu_repeat;    // Menu key repeat follows the game's time step
+  float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
+  float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by (64 bytes total)
+};
+
+static_assert (sizeof (cave_data_s) == 64);
+
+struct patch_site_s
+{
+  const char* name;
+  const char* pattern; // hex bytes, ?? = wildcard
+  ptrdiff_t   offset;  // patch address relative to match
+  uint8_t*    addr     = nullptr;
+};
+
+patch_site_s site_dodge   { "Dodge (double-tap)",        "41 83 7A 14 01 7F 25 41 83 7A 30 01 7F 1E 41 83 7A 4C 01 7F 17 41 83 7A 68 01 7F 10 41 83 BA 84 00 00 00 01 7F 06 8B CD 8B C5 EB 10", 0 };
+// Self-Destruct (L3 + R3 on gamepads) is already on the keyboard: the game calls it "B-Mode"
+//   in its key bindings (B by default, rebindable there).  Our own Self-Destruct key is not
+//   needed, so its code is kept but compiled out (#if 0) here and below.
+#if 0
+patch_site_s site_suicide { "Self-Destruct (L3+R3)",     "41 8B 06 25 00 90 00 00 3D 00 90 00 00 75 07 C7 04 8B 01 00 00 00 41 8B 46 04 25 00 90 00 00 3D 00 90 00 00 75 10 48 63 84 2E ?? ?? ?? ?? C7 44 83 44 01 00 00 00", 0 };
+#endif
+patch_site_s site_mouse   { "Mouse to camera stick",     "F3 0F 10 8B E8 00 00 00 F3 0F 59 0D ?? ?? ?? ?? 48 8B 8B C0 00 00 00 F3 0F 10 83 E4 00 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 5D CC F3 0F 5D C4 F3 0F 5F 0D ?? ?? ?? ?? F3 0F 5F 05 ?? ?? ?? ??", 0 };
+patch_site_s site_turn    { "Camera turn clamp",         "F3 0F 5D 35 ?? ?? ?? ?? F3 44 0F 5D 0D ?? ?? ?? ?? 48 8D 4B 60 F3 0F 5F F7 F3 44 0F 5F CF", 0 };
+// The camera turn's "lea rcx,[timer] | call frame time": the game multiplies the camera
+//   stick by this frame time factor (1.0 at 60 FPS, 0.5 at 120 FPS), so the mouse stub
+//   divides it back out to make mouse turning independent of the frame rate.
+patch_site_s site_frametime { "Camera frame time",       "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F2 E8", 0 };
+// The camera turn's calls to the game's Horizontal and Vertical camera sensitivity
+//   (settings 0-20 -> 0.1-3.0), which it multiplies the camera stick by. The mouse stub
+//     calls them to divide them back out: the mouse follows only its own sensitivity.
+patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 28 C8 48 8D 0D ?? ?? ?? ?? F3 44 0F 59 CE E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F0 E8", 0 };
+// The mouse's camera stick update drops the stick unless its length is at least 300
+//   (x^2 + y^2 >= 90000), and the game then reads the gamepad's. The mouse stub adds the
+//     camera's 200 deadzone to a moving axis, so movements under 100 more were lost: the
+//       jae over the drop becomes a jmp while the mouse camera is fixed.
+patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F3 0F 11 8B 74 01 00 00 73 0D C7 83 74 01 00 00 00 00 00 00 0F 57 C9", 15 };
+// Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
+//   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
+//     FPS menus scrolled twice as fast; the stubs add the game's time step instead (x 256).
+//  * Keyboard: mov ecx,[count] | mov eax,[delay] | inc ecx | mov [count],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_kbrepeat  { "Keyboard key repeat",     "8B 0D ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? FF C1 89 0D ?? ?? ?? ?? 3B C8 76 ?? 8B 15 ?? ?? ?? ?? 03 C2 3B C8 72 ?? 2B CA 89 0D ?? ?? ?? ?? 41 8B 40 04", 0 };
+//  * Gamepad:  mov ecx,[rbx+30h] | mov eax,[delay] | inc ecx | mov [rbx+30h],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?? ?? FF C1 89 4B 30 3B C8 76 17 44 8B 05 ?? ?? ?? ?? 41 03 C0 3B C8 72 09 41 2B C8 89 53 2C 89 4B 30", 0 };
+patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
+patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
+patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
+patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
+// Reset Camera's input getters check the middle mouse button before the action's
+//   keyboard binding and the gamepad:  if (mouse active) { if (middle) return 1; }
+patch_site_s site_mmb1    { "Middle mouse (pressed)",    "48 83 EC 28 83 B9 24 07 00 00 00 74 0D 48 8B 81 C0 01 00 00 83 78 3C 00 75 37", 11 };
+patch_site_s site_mmb2    { "Middle mouse (held)",       "48 83 EC 28 83 B9 24 07 00 00 00 0F 57 C0 74 0D 48 8B 81 C0 01 00 00 0F 2F 40 48 72 37", 14 };
+// The player input update toggles auto-run while the middle mouse button is held:
+//   if (mouse.middle_held) autorun = ! autorun;   (starts only while moving)
+patch_site_s site_mmbrun  { "Middle mouse (auto-run)",   "48 8B 83 C0 01 00 00 44 0F 28 44 24 20 39 68 40 74 11 39 AB 78 06 00 00", 16 };
+// When the mouse locks (gameplay), the cursor's position is saved as fractions of the window
+//   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
+//   appears in the top-left corner; these two movss store them.
+patch_site_s site_cursor  { "Menu cursor position",      "F3 0F 5D 05 ?? ?? ?? ?? 89 45 B7 F3 0F 11 05 ?? ?? ?? ?? 0F 57 C0 F3 0F 2A 45 BB F3 0F 5E C3 F3 41 0F 59 D8 F3 0F 5F C2 F3 0F 2C C3 F3 0F 5D 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ??", 0 };
+// When the mouse locks (a menu closes), the cursor is moved to the window's center:
+//   GetWindowRect (screen coordinates) | center = right - w/2, bottom - h/2 | ClientToScreen | SetCursorPos
+//   The window's position is added twice, so the cursor lands outside the window (and is clamped
+//   to its bottom-right corner) for a frame.  Calling GetClientRect instead makes the center right.
+patch_site_s site_lockpos { "Cursor lock position",      "48 8D 54 24 20 48 8B C8 FF 15 ?? ?? ?? ?? 8B 44 24 2C 66 0F 6E C8 2B 44 24 24 0F 5B C9", 8 };
+patch_site_s site_input   { "Player input update",      "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
+
+// Mouse buttons in the game's own key bindings menu
+//
+//  * Key number -> key index table: xor r9d,r9d | lea rax,[table] | lea r11,[pressed] | lea r10,[table end]
+patch_site_s site_keytbl  { "Key code table",            "45 33 C9 48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 4C 8D 15 ?? ?? ?? ?? 0F 1F 84 00 00 00 00 00 48 63 10", 0 };
+//  * Per-frame input update (mouse, keyboard and gamepad state)
+patch_site_s site_keyupd  { "Input update",              "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 E8 ?? ?? ?? ?? 33 D2 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BD 01 00 00 00", 0 };
+//  * Message (MCD) event lookup by name hash
+patch_site_s site_msgfind { "Message lookup",            "44 8B 41 20 33 C0 4C 63 49 24 44 8B D2 45 85 C0 74 38", 0 };
+
+// Pod program selection (Pod A, B, C), made to step the same way everywhere
+//
+//  * The Shortcuts wheel calls its two step handlers the wrong way round:
+//      Right selects the program to the left (A -> C -> B)
+patch_site_s site_wheel1  { "Shortcuts wheel step 1",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 18", 0 };
+patch_site_s site_wheel2  { "Shortcuts wheel step 2",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 16", 0 };
+//  * The in-game selector (bottom left): the gamepad's Right sets the "previous" input bit (0x400)
+//      and Left the "next" one (0x200); the keyboard (Alt+Left / Alt+Right) is right.  The two
+//      cmp [rax+1C4h] / cmp [rax+1E0h] pick which D-Pad button sets which bit.
+patch_site_s site_padstep { "Gamepad Pod step",          "48 8B 83 E8 03 00 00 39 B8 ?? 01 00 00 74 0D 48 8B 83 70 06 00 00 F6 40 10 06 75 25 39 BB 20 07 00 00 74 27 39 3D ?? ?? ?? ?? 75 1F BA 0B 00 00 00", 9 };
+//  * The selector's HUD slides the new program in from the left on "next": je -> jne picks the
+//      other slide animation (in from the right)
+patch_site_s site_podslide{ "Pod selector slide",        "48 8B B3 A0 00 00 00 48 83 C6 40 39 3D ?? ?? ?? ?? 48 8B CE 0F ?? ?? ?? ?? ?? E8", 0x15 };
+//  * The selector HUD's update; its slide-in-from-the-left animation (7) also lights the right
+//      arrow, and the other one (8) lights none, so the arrow is taken out of animation 7
+//  * The player's input bits (rebuilt every frame from the keyboard and gamepad); "next" (0x200) and
+//      "previous" (0x400) Pod program are only on Alt + the game's Left / Right keys, Alt is hard-wired
+patch_site_s site_podbits { "Player input bits",         "48 89 5C 24 08 57 48 83 EC 60 33 C0 0F 29 74 24 50 48 89 81 38 07 00 00 33 FF 48 89 81 40 07 00 00", 0 };
+//  * While the selector is shown, a key that is neither Alt nor bound to one of its actions hides it
+//      at once; the Pod program keys are made to count as its own keys
+patch_site_s site_podhide { "Pod selector hide check",   "48 89 5C 24 10 57 48 83 EC 20 BA 0D 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BA 0C 00 00 00", 0 };
+patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 48 8B EC 48 83 EC 70 0F 29 74 24 60 0F 29 7C 24 50 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 D8 48 8B D9 E8", 0 };
+
+//  * Render target setup (rcx = render target descriptor, rdx = renderer), not an input fix but
+//      found the same way; see RenderTargetSetup_Detour
+patch_site_s site_rtsetup { "Render target setup",       "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC A0 00 00 00 33 FF C7 45 3F 01 00 00 00 4C 8B D2 48 8B D9", 0 };
+
+//////////////////////////////////////////////////////////////////////////////
+// Settings
+//////////////////////////////////////////////////////////////////////////////
+struct settings_s
+{
+  bool  no_double_tap_dodge = true;
+  bool  no_hold_taunt       = true;
+  bool  no_mouse_pod_fire   = true;
+  bool  no_mmb_camera_reset = true;
+  bool  no_mmb_autorun      = true;
+  bool  center_cursor       = true;
+  bool  fix_lock_cursor     = true;
+  bool  custom_cursor      = false;
+  std::wstring
+        cursor_file;        // .cur or .ani; relative to the game's Special K profile
+  bool  camera_fix          = true;
+  bool  mouse_bindable      = true;
+  bool  pod_order           = true;
+  float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
+  bool  menu_repeat         = true;
+
+  SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  SK_Keybind suicide_key { "NieR_SelfDestructKey", L"X"          };
+#endif
+  SK_Keybind taunt_key   { "NieR_TauntKey",        L"Z"          };
+  SK_Keybind pod_next_key{ "NieR_PodNextKey",      L"4"          };
+  SK_Keybind pod_prev_key{ "NieR_PodPrevKey",      L"3"          };
+
+  struct {
+    sk::ParameterBool*    no_double_tap_dodge = nullptr;
+    sk::ParameterBool*    no_hold_taunt       = nullptr;
+    sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
+    sk::ParameterBool*    no_mmb_camera_reset = nullptr;
+    sk::ParameterBool*    no_mmb_autorun      = nullptr;
+    sk::ParameterBool*    center_cursor       = nullptr;
+    sk::ParameterBool*    fix_lock_cursor     = nullptr;
+    sk::ParameterBool*    custom_cursor       = nullptr;
+    sk::ParameterStringW* cursor_file         = nullptr;
+    sk::ParameterBool*    camera_fix          = nullptr;
+    sk::ParameterBool*    mouse_bindable      = nullptr;
+    sk::ParameterBool*    pod_order           = nullptr;
+    sk::ParameterFloat*   mouse_sensitivity   = nullptr;
+    sk::ParameterBool*    menu_repeat         = nullptr;
+    sk::ParameterStringW* dodge_key           = nullptr;
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    sk::ParameterStringW* suicide_key         = nullptr;
+#endif
+    sk::ParameterStringW* taunt_key           = nullptr;
+    sk::ParameterStringW* pod_next_key        = nullptr;
+    sk::ParameterStringW* pod_prev_key        = nullptr;
+  } ini;
+} settings;
+
+cave_data_s* cave        = nullptr;
+bool         initialized = false;
+bool         sse41       = false;
+
+// Feature availability (all signatures for a feature were found and patched)
+#if 0 // Self-Destruct is the game's "B-Mode" key
+bool has_suicide = false;
+#endif
+
+bool has_dodge   = false,
+     has_camera  = false,
+     has_pod     = false,
+     has_taunt   = false,
+     has_threshold = false,
+     has_mmb     = false, // Middle mouse button Reset Camera
+     has_mmbrun  = false, // Middle mouse button auto-run
+     has_cursor  = false, // Center the cursor when menus show it
+     has_lockpos = false, // Center the cursor in the window when the mouse locks
+     has_input   = false,
+     has_mouse   = false, // Mouse 3/4/5 in the game's key bindings
+     has_podorder = false, // Pod program selection order
+     has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
+     has_podkeys  = false, // Next / Previous Pod program keys
+     has_rtsize   = false, // Render target size repair
+     has_repeat   = false; // Menu key repeat follows the time step
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//
+//   The game identifies keys by a "key number" (what its settings store), which
+//   a table turns into a "key index": a bit in its held / pressed / repeat key
+//   arrays.  Mouse buttons already have key indices (182 = left, 183 = right,
+//   184 = middle, set by the game every frame), but no key number points at
+//   them, so the bindings menu can never capture one.
+//
+//   Three key numbers that map to no key are given to Mouse 3, 4 and 5.  Mouse
+//   4 and 5 are dropped by the game's DirectInput code, so their key indices
+//   (unused by any key) are set here after each input update.  Their icon in
+//   menus is the game's middle mouse icon, and their names are added to the
+//   message file that holds the key names (CORE_PC_KEY_###).
+//////////////////////////////////////////////////////////////////////////////
+struct mouse_button_s
+{
+  uint32_t    number;    // Key number (a value the game's settings store)
+  uint32_t    index;     // Key index (bit in the key arrays)
+  int         vkey;      // Windows virtual key, if the game does not set it itself
+  const char* name;      // Shown in menus
+};
+
+constexpr mouse_button_s mouse_buttons [] = {
+  { 67, 184, 0,           "Mouse 3" },
+  { 70, 185, VK_XBUTTON1, "Mouse 4" },
+  { 71, 187, VK_XBUTTON2, "Mouse 5" },
+};
+
+constexpr uint32_t KeyIndex_None = 186; // The table's value for "no key"
+
+// Menu cursor position: the two stores of the saved position, and what they store into
+uint8_t* cursor_store [2]      = { };
+uint8_t  cursor_orig  [2][8]   = { };
+float*   cursor_frac  [2]      = { };
+
+// Cursor lock position: the call's displacement, to GetWindowRect (original) or GetClientRect (fixed)
+int32_t  lockpos_orig_disp     = 0;
+int32_t  lockpos_fixed_disp    = 0;
+
+// Pod program selection: the Shortcuts wheel's two step handlers, and the gamepad's two D-Pad sources
+uint8_t* wheel_target [2]      = { };
+uint8_t  padstep_orig [2]      = { };
+
+uint32_t* key_table      = nullptr; // Key number -> key index
+size_t    key_table_size = 0;
+uint32_t* keys_held      = nullptr; // Key arrays, 192 bits each
+uint32_t* keys_pressed   = nullptr;
+uint32_t* keys_repeat    = nullptr;
+
+
+//////////////////////////////////////////////////////////////////////////////
+// Helpers
+//////////////////////////////////////////////////////////////////////////////
+bool
+ParsePattern ( const char*            szPattern,
+               std::vector <uint8_t>& bytes,
+               std::vector <uint8_t>& mask )
+{
+  bytes.clear ();
+  mask.clear  ();
+
+  for (const char* p = szPattern; *p != '\0'; )
+  {
+    if (*p == ' ') { ++p; continue; }
+
+    if (p [0] == '?' && p [1] == '?')
+    {
+      bytes.push_back (0x00);
+      mask.push_back  (0x00);
+      p += 2;
+      continue;
+    }
+
+    char hex [3] = { p [0], p [1], '\0' };
+    char* end    = nullptr;
+
+    bytes.push_back (static_cast <uint8_t> (strtoul (hex, &end, 16)));
+    mask.push_back  (0xFF);
+
+    if (end != &hex [2])
+      return false;
+
+    p += 2;
+  }
+
+  return (! bytes.empty ());
+}
+
+// Scans only the executable sections of the game's exe, which is all these
+//   signatures can match. This runs during Special K's startup, before DXGI
+//   is hooked, so it has to be fast: the generic SK_ScanAligned walks every
+//   committed page in the process and took ~110 ms per signature, long enough
+//   for the game to create its swapchain before Special K's hooks were ready.
+uint8_t*
+ScanCode ( const std::vector <uint8_t>& bytes,
+           const std::vector <uint8_t>& mask,
+           uint8_t*                     after     = nullptr,
+           bool                         code_only = true )
+{
+  // Patterns are required to start with a fixed byte (checked by caller)
+  const uint8_t first = bytes [0];
+  const size_t  len   = bytes.size ();
+
+  auto* base =
+    reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+  auto* dos  =
+    reinterpret_cast <IMAGE_DOS_HEADER *> (base);
+  auto* nt   =
+    reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
+
+  IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION (nt);
+
+  for ( WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec )
+  {
+    if (code_only && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+      continue;
+
+    uint8_t* begin = base + sec->VirtualAddress;
+    uint8_t* end   = begin + sec->Misc.VirtualSize;
+
+    if (after != nullptr)
+    {
+      if (after >= end) continue;
+      if (after >  begin) begin = after;
+    }
+
+    if (static_cast <size_t> (end - begin) < len)
+      continue;
+
+    uint8_t* last = end - len;
+
+    for ( uint8_t* p = begin; p <= last; ++p )
+    {
+      p = static_cast <uint8_t *> (
+        memchr (p, first, static_cast <size_t> (last - p) + 1)
+      );
+
+      if (p == nullptr)
+        break;
+
+      size_t j = 1;
+
+      for ( ; j < len; ++j )
+      {
+        if (mask [j] != 0x00 && p [j] != bytes [j])
+          break;
+      }
+
+      if (j == len)
+        return p;
+    }
+  }
+
+  return nullptr;
+}
+
+bool
+FindSite (patch_site_s& site)
+{
+  std::vector <uint8_t> bytes, mask;
+
+  if (! ParsePattern (site.pattern, bytes, mask) || mask [0] == 0x00)
+    return false;
+
+  uint8_t* match = ScanCode (bytes, mask);
+
+  if (match == nullptr)
+  {
+    SK_LOGi0 (L"Signature not found: %hs", site.name);
+    return false;
+  }
+
+  // Must be unique
+  if (ScanCode (bytes, mask, match + 1) != nullptr)
+  {
+    SK_LOGi0 (L"Signature not unique: %hs", site.name);
+    return false;
+  }
+
+  site.addr = match + site.offset;
+
+  SK_LOGi0 (L"%-24hs @ %p", site.name, site.addr);
+
+  return true;
+}
+
+void
+WriteCode (void* dst, const void* src, size_t len)
+{
+  DWORD dwOld = 0;
+
+  if (VirtualProtect (dst, len, PAGE_EXECUTE_READWRITE, &dwOld))
+  {
+    memcpy           (dst, src, len);
+    VirtualProtect   (dst, len, dwOld, &dwOld);
+    FlushInstructionCache (GetCurrentProcess (), dst, len);
+  }
+}
+
+void
+WriteByte (uint8_t* dst, uint8_t value)
+{
+  if (dst != nullptr && *dst != value)
+    WriteCode (dst, &value, 1);
+}
+
+// jmp rel32 from 'site' to 'target', NOP-padding the remainder of 'len'
+void
+WriteJump (uint8_t* site, const void* target, size_t len = 5)
+{
+  uint8_t code [64] = { };
+
+  SK_ReleaseAssert (len >= 5 && len <= sizeof (code));
+
+  // The assert only logs: never write past the buffer
+  if (len < 5 || len > sizeof (code))
+    return;
+
+  const intptr_t rel =
+    reinterpret_cast <intptr_t> (target) -
+   (reinterpret_cast <intptr_t> (site) + 5);
+
+  SK_ReleaseAssert (rel >= INT32_MIN && rel <= INT32_MAX);
+
+  const auto rel32 =
+    static_cast <int32_t> (rel);
+
+  code [0] = 0xE9;
+  memcpy (&code [1], &rel32, 4);
+
+  for (size_t i = 5; i < len; ++i)
+    code [i] = 0x90;
+
+  WriteCode (site, code, len);
+}
+
+// Allocates RWX memory within +/- 2 GiB of 'near_addr' (for rel32 jumps)
+uint8_t*
+AllocNear (uintptr_t near_addr, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran   = si.dwAllocationGranularity;
+  const uintptr_t span   = 0x7FF00000ULL - (16ULL * 1024 * 1024);
+  const uintptr_t lowest = std::max ( reinterpret_cast <uintptr_t> (si.lpMinimumApplicationAddress),
+                                      near_addr > span ? near_addr - span : 0 );
+  const uintptr_t high   = std::min ( reinterpret_cast <uintptr_t> (si.lpMaximumApplicationAddress),
+                                      near_addr + span );
+
+  auto TryAt = [&](uintptr_t addr) -> uint8_t*
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (VirtualQuery (reinterpret_cast <void *> (addr), &mbi, sizeof (mbi)) == 0 || mbi.State != MEM_FREE)
+      return nullptr;
+
+    return
+      static_cast <uint8_t *> (
+        VirtualAlloc (reinterpret_cast <void *> (addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+      );
+  };
+
+  // Search downwards first (below the executable image), then upwards
+  for (uintptr_t addr = (near_addr & ~(gran - 1)) - gran; addr > lowest; addr -= gran)
+  {
+    if (auto* p = TryAt (addr))
+      return p;
+  }
+
+  for (uintptr_t addr = (near_addr & ~(gran - 1)) + gran; addr < high; addr += gran)
+  {
+    if (auto* p = TryAt (addr))
+      return p;
+  }
+
+  return nullptr;
+}
+
+uint8_t*
+DecodeRipTarget (uint8_t* instr, size_t disp_offset, size_t instr_len)
+{
+  int32_t disp = 0;
+  memcpy (&disp, instr + disp_offset, 4);
+
+  return instr + instr_len + disp;
+}
+
+// A unique, null-terminated string anywhere in the executable's image
+uint8_t*
+FindString (const char* str)
+{
+  const size_t len = strlen (str) + 1;
+
+  std::vector <uint8_t> bytes (str, str + len),
+                        mask  (len, 0xFF);
+
+  uint8_t* match = ScanCode (bytes, mask, nullptr, false);
+
+  if (match == nullptr || ScanCode (bytes, mask, match + 1, false) != nullptr)
+  {
+    SK_LOGi0 (L"String not found or not unique: %hs", str);
+    return nullptr;
+  }
+
+  return match;
+}
+
+// The game's key arrays: bit 'index', most significant bit first
+void
+SetKeyBit (uint32_t* keys, uint32_t index, bool set)
+{
+  const uint32_t mask = 0x80000000U >> (index & 31);
+
+  if (set) keys [index >> 5] |=  mask;
+  else     keys [index >> 5] &= ~mask;
+}
+
+// Allocates RW memory above 'base', within 4 GiB of it (for 32-bit offsets from 'base')
+uint8_t*
+AllocAbove (uintptr_t base, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran = si.dwAllocationGranularity;
+  const uintptr_t high = std::min ( reinterpret_cast <uintptr_t> (si.lpMaximumApplicationAddress),
+                                    base + 0xF0000000ULL );
+
+  for (uintptr_t addr = (base & ~(gran - 1)) + gran; addr + size < high; addr += gran)
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (VirtualQuery (reinterpret_cast <void *> (addr), &mbi, sizeof (mbi)) == 0)
+      break;
+
+    if (mbi.State != MEM_FREE)
+    {
+      // Skip the whole region
+      addr = ((reinterpret_cast <uintptr_t> (mbi.BaseAddress) + mbi.RegionSize + gran - 1) & ~(gran - 1)) - gran;
+      continue;
+    }
+
+    if (auto* p = VirtualAlloc (reinterpret_cast <void *> (addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+      return static_cast <uint8_t *> (p);
+  }
+
+  return nullptr;
+}
+
+// The game's message (MCD) event ids: CRC-32 of the lower-case name, top bit cleared
+uint32_t
+MessageEventId (const char* name)
+{
+  uint32_t crc = 0xFFFFFFFFU;
+
+  for (const char* c = name; *c != '\0'; ++c)
+  {
+    crc ^= static_cast <uint8_t> (tolower (static_cast <unsigned char> (*c)));
+
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1)));
+  }
+
+  return (~crc) & 0x7FFFFFFFU;
+}
+
+bool
+IsKeyHeld (const SK_Keybind& kb)
+{
+  if (kb.vKey == 0)
+    return false;
+
+  if ((SK_GetAsyncKeyState (kb.vKey) & 0x8000) == 0)
+    return false;
+
+  if (kb.ctrl  && (SK_GetAsyncKeyState (VK_CONTROL) & 0x8000) == 0) return false;
+  if (kb.shift && (SK_GetAsyncKeyState (VK_SHIFT)   & 0x8000) == 0) return false;
+  if (kb.alt   && (SK_GetAsyncKeyState (VK_MENU)    & 0x8000) == 0) return false;
+
+  return true;
+}
+
+bool
+CanReadKeys (void)
+{
+  return
+    SK_IsGameWindowActive () && (! SK_ImGui_WantKeyboardCapture ());
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Stub builders
+//////////////////////////////////////////////////////////////////////////////
+
+// Dodge: replaces the 5x tap-count check with
+//   (dodge key held) || (! no_double_tap && original tap-count check)
+uint8_t*
+BuildDodgeStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub    = e.p;
+  uint8_t* dodge   = site + 0x2C; // existing "dodge" path
+  uint8_t* nododge = site + 0x26; // existing "no dodge" path
+
+  e.cmp_byte0 (&cave->dodge_held);    e.jcc (cc_ne, dodge);
+  e.cmp_byte0 (&cave->no_double_tap); e.jcc (cc_ne, nododge);
+
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x14, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+14h],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x30, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+30h],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x4C, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+4Ch],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x68, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+68h],1
+  e.bytes ({ 0x41, 0x83, 0xBA, 0x84, 0x00, 0x00, 0x00, 0x01 }); e.jcc (cc_g, dodge); // cmp [r10+84h],1
+  e.jmp   (nododge);
+
+  return stub;
+}
+
+#if 0 // Self-Destruct is the game's "B-Mode" key
+// Self-Destruct: original L3+R3 check, OR'd with the key (held, and pressed on its rising edge)
+uint8_t*
+BuildSuicideStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  // Held
+  e.bytes ({ 0x41, 0x8B, 0x06 });                     // mov eax,[r14]
+  e.bytes ({ 0x25, 0x00, 0x90, 0x00, 0x00 });         // and eax,9000h
+  e.bytes ({ 0x3D, 0x00, 0x90, 0x00, 0x00 });         // cmp eax,9000h
+  auto set_held  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->sd_held);
+  auto skip_held = e.jcc8 (cc_e);
+  e.bind8 (set_held);
+  e.bytes ({ 0xC7, 0x04, 0x8B, 0x01, 0x00, 0x00, 0x00 }); // mov [rbx+rcx*4],1
+  e.bind8 (skip_held);
+
+  // Pressed (key rising edge)
+  e.bytes ({ 0x0F, 0xB6, 0x05 }); e.rip (&cave->sd_held);  // movzx eax, byte [sd_held]
+  e.bytes ({ 0x0F, 0xB6, 0x15 }); e.rip (&cave->sd_prev);  // movzx edx, byte [sd_prev]
+  e.bytes ({ 0x88, 0x05 });       e.rip (&cave->sd_prev);  // mov [sd_prev], al
+  e.bytes ({ 0xF7, 0xD2 });                                 // not edx
+  e.bytes ({ 0x21, 0xD0 });                                 // and eax,edx
+  e.bytes ({ 0xA8, 0x01 });                                 // test al,1
+  auto set_pressed = e.jcc8 (cc_ne);
+  e.bytes ({ 0x41, 0x8B, 0x46, 0x04 });                   // mov eax,[r14+4]
+  e.bytes ({ 0x25, 0x00, 0x90, 0x00, 0x00 });             // and eax,9000h
+  e.bytes ({ 0x3D, 0x00, 0x90, 0x00, 0x00 });             // cmp eax,9000h
+  auto skip_pressed = e.jcc8 (cc_ne);
+  e.bind8 (set_pressed);
+  e.bytes ({ 0xC7, 0x44, 0x8B, 0x44, 0x01, 0x00, 0x00, 0x00 }); // mov [rbx+rcx*4+44h],1
+  e.bind8 (skip_pressed);
+
+  e.jmp (site + 0x36);
+
+  return stub;
+}
+#endif
+
+// Mouse -> camera stick: when fixed, (dx, dy) * scale + copysign (deadzone) for non-zero
+//   axes, with no +/-1000 clamp.  Otherwise, runs the original code.
+uint8_t*
+BuildMouseStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto orig = e.jcc32 (cc_e);
+
+  e.bytes ({ 0x8B, 0x83, 0xE4, 0x00, 0x00, 0x00 });              // mov eax,[rbx+E4h]
+  e.bytes ({ 0x0B, 0x83, 0xE8, 0x00, 0x00, 0x00 });              // or  eax,[rbx+E8h]
+  e.bytes ({ 0x0F, 0x95, 0x05 }); e.rip (&cave->mouse_moved);    // setne [mouse_moved]
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x15 }); e.rip (&cave->mouse_scale); // movss xmm2,[scale]
+
+  // The game turns the camera by stick * frame time, while mouse movement is already
+  //   per frame: divide the scale by the frame time factor (leaf function: rax, xmm0)
+  if (site_frametime.addr != nullptr)
+  {
+    e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (DecodeRipTarget (site_frametime.addr, 3, 7)); // lea rcx,[timer]
+    e.call  (DecodeRipTarget (site_frametime.addr + 7, 1, 5));    // call frame time -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_frame_time); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+  }
+
+  // The game multiplies the camera stick by its Horizontal and Vertical sensitivity:
+  //   divide each axis by it (leaf functions: eax, ecx, xmm0; xmm3 and xmm5 are free here).
+  //     The turn code calls the one for the stick's X (horizontal) second.
+  if (site_sens.addr != nullptr)
+  {
+    e.call  (DecodeRipTarget (site_sens.addr + 0x22, 1, 5));     // call horizontal -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0x0F, 0x28, 0xDA });                                // movaps xmm3,xmm2
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD8 });                          // divss  xmm3,xmm0
+    e.call  (DecodeRipTarget (site_sens.addr,        1, 5));     // call vertical -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+    e.bytes ({ 0x0F, 0x14, 0xDA });                                // unpcklps xmm3,xmm2
+    e.bytes ({ 0x0F, 0x28, 0xD3 });                                // movaps xmm2,xmm3
+  }
+
+  else
+    e.bytes ({ 0x0F, 0x14, 0xD2 });                              // unpcklps xmm2,xmm2
+
+  e.bytes ({ 0xF2, 0x0F, 0x10, 0x83, 0xE4, 0x00, 0x00, 0x00 });  // movsd  xmm0,[rbx+E4h]
+  e.bytes ({ 0x0F, 0x59, 0xC2 });                                // mulps  xmm0,xmm2
+  e.bytes ({ 0x48, 0x8B, 0x8B, 0xC0, 0x00, 0x00, 0x00 });        // mov    rcx,[rbx+C0h]
+  e.bytes ({ 0x0F, 0x28, 0xD0 });                                // movaps xmm2,xmm0
+  e.bytes ({ 0x0F, 0x54, 0x15 }); e.rip (&cave->sign_mask);      // andps  xmm2,[sign_mask]
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x2D }); e.rip (&cave->deadzone); // movss  xmm5,[deadzone]
+  e.bytes ({ 0x0F, 0x14, 0xED });                                // unpcklps xmm5,xmm5
+  e.bytes ({ 0x0F, 0x56, 0xD5 });                                // orps   xmm2,xmm5
+  e.bytes ({ 0x0F, 0x57, 0xDB });                                // xorps  xmm3,xmm3
+  e.bytes ({ 0x0F, 0xC2, 0xD8, 0x04 });                          // cmpneqps xmm3,xmm0
+  e.bytes ({ 0x0F, 0x54, 0xD3 });                                // andps  xmm2,xmm3
+  e.bytes ({ 0x0F, 0x58, 0xC2 });                                // addps  xmm0,xmm2
+  e.bytes ({ 0xF2, 0x0F, 0x11, 0x83, 0x0C, 0x01, 0x00, 0x00 });  // movsd  [rbx+10Ch],xmm0
+  e.jmp   (site + 0x57);
+
+  e.bind32 (orig);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x8B, 0xE8, 0x00, 0x00, 0x00 });  // movss xmm1,[rbx+E8h] (displaced)
+  e.jmp   (site + 0x08);
+
+  return stub;
+}
+
+// Menu key repeat (keyboard or gamepad): the counter goes up by the game's time step x 256
+//   (256 per frame at 60 FPS) and is compared to the delay and interval x 256, or runs the
+//     game's own code (+1, unscaled) when off.  rax, rcx and xmm0 are free at both sites
+//       (the frame time getter is a leaf using them); the gamepad's held mask (edx) is kept.
+static float repeat_consts [4] = { 0.1f, 4.0f, 256.0f, 0.0f }; // step min, step max, scale
+
+uint8_t*
+BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad)
+{
+  uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
+  uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
+
+  // The constants live in the cave (rip-relative reach)
+  auto* consts = reinterpret_cast <float *> (e.p);
+  memcpy (consts, repeat_consts, sizeof (repeat_consts));
+  e.p += sizeof (repeat_consts);
+
+  uint8_t* stub = e.p;
+
+  uint8_t *count, *delay, *interval, *no_repeat, *repeat;
+
+  if (gamepad)
+  {
+    count     = nullptr; // [rbx+30h]
+    delay     = DecodeRipTarget (site + 0x03, 2, 6);
+    interval  = DecodeRipTarget (site + 0x12, 3, 7);
+    no_repeat = site + 0x29; // also where a repeat continues
+    repeat    = no_repeat;
+  }
+
+  else
+  {
+    count     = DecodeRipTarget (site + 0x00, 2, 6);
+    delay     = DecodeRipTarget (site + 0x06, 2, 6);
+    interval  = DecodeRipTarget (site + 0x18, 2, 6);
+    no_repeat = (site + 0x18) + static_cast <int8_t> (site [0x17]);
+    repeat    = site + 0x2C;
+  }
+
+  // eax = flag ? round (clamp (step) * 256) : 1
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                    // mov eax,1
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto have_inc = e.jcc8 (cc_e);
+  e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                  // lea rcx,[timer]
+  e.call  (getter);                                               // call frame time -> xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&consts [0]);      // maxss xmm0,[min]
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x05 }); e.rip (&consts [1]);      // minss xmm0,[max]
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [2]);      // mulss xmm0,[256]
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bind8 (have_inc);
+
+  // eax = count += eax
+  if (gamepad)
+  {
+    e.bytes ({ 0x03, 0x43, 0x30 });                               // add eax,[rbx+30h]
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+  }
+  else
+  {
+    e.bytes ({ 0x03, 0x05 }); e.rip (count);                      // add eax,[count]
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+  }
+
+  // ecx = delay (x 256)
+  e.bytes ({ 0x8B, 0x0D }); e.rip (delay);                        // mov ecx,[delay]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto delay_unscaled = e.jcc8 (cc_e);
+  e.bytes ({ 0xC1, 0xE1, 0x08 });                                 // shl ecx,8
+  e.bind8 (delay_unscaled);
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_be, no_repeat);
+
+  // interval (x 256): edx (keyboard) or r8d (gamepad, edx is its held mask)
+  if (gamepad) { e.bytes ({ 0x44, 0x8B, 0x05 }); e.rip (interval); } // mov r8d,[interval]
+  else         { e.bytes ({ 0x8B, 0x15 });       e.rip (interval); } // mov edx,[interval]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto interval_unscaled = e.jcc8 (cc_e);
+  if (gamepad)   e.bytes ({ 0x41, 0xC1, 0xE0, 0x08 });           // shl r8d,8
+  else           e.bytes ({ 0xC1, 0xE2, 0x08 });                 // shl edx,8
+  e.bind8 (interval_unscaled);
+  if (gamepad)   e.bytes ({ 0x41, 0x03, 0xC8 });                 // add ecx,r8d
+  else           e.bytes ({ 0x03, 0xCA });                       // add ecx,edx
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_b, no_repeat);
+
+  // Repeat: count -= interval
+  if (gamepad)
+  {
+    e.bytes ({ 0x41, 0x2B, 0xC0 });                               // sub eax,r8d
+    e.bytes ({ 0x89, 0x53, 0x2C });                               // mov [rbx+2Ch],edx (repeat = held)
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+    e.jmp   (repeat);
+  }
+  else
+  {
+    e.bytes ({ 0x2B, 0xC2 });                                     // sub eax,edx
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+    e.jmp   (repeat);
+  }
+
+  return stub;
+}
+
+// Camera turn: skips the 800 stick clamp when fixed
+uint8_t*
+BuildTurnStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  uint8_t* clamp = DecodeRipTarget (site, 4, 8);
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto skip = e.jcc32 (cc_ne);
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x35 });       e.rip (clamp); // minss xmm6,[clamp]
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x5D, 0x0D }); e.rip (clamp); // minss xmm9,[clamp]
+  e.bind32 (skip);
+  e.jmp    (site + 0x11);
+
+  return stub;
+}
+
+// Camera smoothing: after the game's eye smoothing step, applies only this frame's
+//   mouse rotation to the eye, keeping the smoothed distance (no chord cutting).
+uint8_t*
+BuildCameraStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  uint8_t* vec_add = DecodeRipTarget (site, 1, 5);
+
+  e.call  (vec_add);                                                   // original call
+
+  e.bytes ({ 0x0F, 0x10, 0x8F, 0x40, 0x01, 0x00, 0x00 });              // movups xmm1,[rdi+140h]
+  e.bytes ({ 0x0F, 0x10, 0x97, 0x50, 0x01, 0x00, 0x00 });              // movups xmm2,[rdi+150h]
+  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (D)
+  e.bytes ({ 0x0F, 0x28, 0x15 }); e.rip (&cave->camera_prev);          // movaps xmm2,[prev]
+  e.bytes ({ 0x0F, 0x29, 0x0D }); e.rip (&cave->camera_prev);          // movaps [prev],xmm1
+  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (delta)
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto done0 = e.jcc32 (cc_e);
+  e.cmp_byte0 (&cave->mouse_moved);
+  e.clr_byte  (&cave->mouse_moved);                                    // (mov keeps flags)
+  auto done1 = e.jcc32 (cc_e);
+
+  e.bytes ({ 0x0F, 0x10, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups xmm0,[rdi+F0h]  (S)
+  e.bytes ({ 0x0F, 0x10, 0xA7, 0x00, 0x01, 0x00, 0x00 });              // movups xmm4,[rdi+100h] (T)
+  e.bytes ({ 0x0F, 0x28, 0xD0 });                                      // movaps xmm2,xmm0
+  e.bytes ({ 0x0F, 0x5C, 0xD4 });                                      // subps  xmm2,xmm4      (O)
+  e.bytes ({ 0x0F, 0x28, 0xDA });                                      // movaps xmm3,xmm2
+  e.bytes ({ 0x0F, 0x58, 0xD9 });                                      // addps  xmm3,xmm1      (O')
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xD2, 0x7F });                    // dpps   xmm2,xmm2,7Fh  |O|^2
+  e.bytes ({ 0x0F, 0x28, 0xEB });                                      // movaps xmm5,xmm3
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xED, 0x7F });                    // dpps   xmm5,xmm5,7Fh  |O'|^2
+  e.bytes ({ 0x0F, 0x5E, 0xD5 });                                      // divps  xmm2,xmm5
+  e.bytes ({ 0x0F, 0x51, 0xD2 });                                      // sqrtps xmm2,xmm2
+  e.bytes ({ 0x0F, 0x59, 0xDA });                                      // mulps  xmm3,xmm2
+  e.bytes ({ 0x0F, 0x58, 0xDC });                                      // addps  xmm3,xmm4
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x0C, 0xC3, 0x07 });                    // blendps xmm0,xmm3,7 (keep w)
+  e.bytes ({ 0x0F, 0x11, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups [rdi+F0h],xmm0
+
+  e.bind32 (done0);
+  e.bind32 (done1);
+  e.jmp    (site + 0x05);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Player input update hook (polls keys once per game frame, triggers Taunt)
+//////////////////////////////////////////////////////////////////////////////
+using PlayerInputUpdate_pfn = int64_t (__fastcall *)(void* input, void* ctx, float a, float b);
+      PlayerInputUpdate_pfn
+      PlayerInputUpdate_Original = nullptr;
+
+constexpr ptrdiff_t PlayerFromInput  = 0xCA0;
+constexpr ptrdiff_t PlayerState      = 0x670;
+constexpr ptrdiff_t PlayerCharacter  = 0x5B8;
+constexpr uint32_t  State_Taunt      = 0x14;
+constexpr size_t    VTable_SetState  = 0x90 / sizeof (void *);
+
+void
+UpdateKeyFlags (bool& taunt_held)
+{
+  const bool keys = CanReadKeys ();
+
+  cave->dodge_held = (keys && IsKeyHeld (settings.dodge_key))   ? 1 : 0;
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  cave->sd_held    = (keys && IsKeyHeld (settings.suicide_key)) ? 1 : 0;
+#endif
+  taunt_held       = (keys && IsKeyHeld (settings.taunt_key));
+}
+
+void
+TryTaunt (void* input)
+{
+  __try
+  {
+    auto* player =
+      static_cast <uint8_t *> (input) - PlayerFromInput;
+
+    const uint32_t character = *reinterpret_cast <uint32_t *> (player + PlayerCharacter);
+    const uint32_t state     = *reinterpret_cast <uint32_t *> (player + PlayerState);
+
+    // Only A2 has this taunt; only start it from idle or movement
+    if ((character - 0x10100) > 1 || state > 2)
+      return;
+
+    using SetState_pfn = int64_t (__fastcall *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
+
+    auto** vtable =
+      *reinterpret_cast <void ***> (player);
+
+    reinterpret_cast <SetState_pfn> (vtable [VTable_SetState])
+      (player, State_Taunt, 0, 0, 0);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
+int64_t
+__fastcall
+PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
+{
+  static bool taunt_prev = false;
+         bool taunt_held = false;
+
+  if (cave != nullptr)
+    UpdateKeyFlags (taunt_held);
+
+  const int64_t ret =
+    PlayerInputUpdate_Original (input, ctx, a, b);
+
+  if (taunt_held && (! taunt_prev) && input != nullptr)
+    TryTaunt (input);
+
+  taunt_prev = taunt_held;
+
+  return ret;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Next / Previous Pod program keys
+//
+//  The game steps the Pod program on bit 0x200 (next) / 0x400 (previous) of the player's
+//    "pressed" input word, which it rebuilds every frame.  On the keyboard it sets them only for
+//    Alt + its Left / Right keys, with Alt hard-wired.  These keys set them for one frame.
+//////////////////////////////////////////////////////////////////////////////
+using PlayerInputBits_pfn = void (__fastcall *)(void* input);
+      PlayerInputBits_pfn PlayerInputBits_Original = nullptr;
+
+constexpr ptrdiff_t Input_Pressed  = 0x73C; // The "pressed" input word
+constexpr ptrdiff_t Input_Keyboard = 0x720; // The keyboard drives this player
+constexpr uint32_t  Input_PodNext  = 0x200;
+constexpr uint32_t  Input_PodPrev  = 0x400;
+
+void
+PodKeys_Apply (uint8_t* input)
+{
+  static bool next_prev = false,
+              prev_prev = false;
+
+  __try
+  {
+    if (*reinterpret_cast <uint32_t *> (input + Input_Keyboard) == 0)
+      return;
+
+    const bool keys = CanReadKeys ();
+    const bool next = keys && IsKeyHeld (settings.pod_next_key);
+    const bool prev = keys && IsKeyHeld (settings.pod_prev_key);
+
+    auto& pressed =
+      *reinterpret_cast <uint32_t *> (input + Input_Pressed);
+
+    if (next && (! next_prev)) pressed |= Input_PodNext;
+    if (prev && (! prev_prev)) pressed |= Input_PodPrev;
+
+    next_prev = next;
+    prev_prev = prev;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
+// The selector's "other input: hide now" check
+using PodSelectorHide_pfn = int (__fastcall *)(void);
+      PodSelectorHide_pfn PodSelectorHide_Original = nullptr;
+
+int
+__fastcall
+PodSelectorHide_Detour (void)
+{
+  // Like Alt + Left / Right, the Pod program keys keep the selector on screen
+  if ( CanReadKeys () && ( IsKeyHeld (settings.pod_next_key) ||
+                           IsKeyHeld (settings.pod_prev_key) ) )
+    return 0;
+
+  return
+    PodSelectorHide_Original ();
+}
+
+// The game keeps a nominal size for each render target and rescales it in place, rounding down,
+//   when the resolution changes. A trip through a size that doesn't divide evenly (such as a
+//   Remote Desktop session) leaves the full-screen targets at 1920x1077 and their half / quarter
+//   size copies at 960x537 / 480x267 for good, while the depth buffer is always made at the real
+//   1920x1080. D3D11 refuses to bind a depth buffer whose size differs from the render targets',
+//   so the game draws without depth testing (yellow haze, far objects over near ones).
+//
+// The descriptor (rcx) holds, at negative offsets: the nominal width / height (-38h / -34h), a
+//   flag that the nominal size is relative to a reference size (-10h) and that reference width /
+//   height (-0Ch / -08h); the size used is nominal x current resolution / reference. A nominal
+//   size a few pixels short of the reference, or of half or a quarter of it, is put back.
+using RenderTargetSetup_pfn = uintptr_t (__fastcall *)(uint8_t* desc, void* renderer, void* a3, void* a4);
+      RenderTargetSetup_pfn RenderTargetSetup_Original = nullptr;
+
+uintptr_t
+__fastcall
+RenderTargetSetup_Detour (uint8_t* desc, void* renderer, void* a3, void* a4)
+{
+  auto* nominal  = reinterpret_cast <uint32_t *>       (desc - 0x38); // width, height
+  auto  relative = *reinterpret_cast <const uint32_t *> (desc - 0x10);
+  auto* ref      = reinterpret_cast <const uint32_t *> (desc - 0x0C); // width, height
+
+  constexpr uint32_t max_loss = 8; // Pixels lost to rounding that are put back
+
+  if (relative != 0 && ref [0] != 0 && ref [1] != 0)
+  {
+    for ( uint32_t shift = 0; shift <= 2; ++shift )
+    {
+      const uint32_t w = ref [0] >> shift,
+                     h = ref [1] >> shift;
+
+      // Only exact fractions of the reference size
+      if ((w << shift) != ref [0] || (h << shift) != ref [1])
+        break;
+
+      if ( nominal [0] <= w && w - nominal [0] <= max_loss &&
+           nominal [1] <= h && h - nominal [1] <= max_loss )
+      {
+        if (nominal [0] != w || nominal [1] != h)
+        {
+          SK_LOGi0 ( L"Render target size %ux%u (reference %ux%u) repaired to %ux%u",
+                       nominal [0], nominal [1], ref [0], ref [1], w, h );
+
+          nominal [0] = w;
+          nominal [1] = h;
+        }
+
+        break;
+      }
+    }
+  }
+
+  return
+    RenderTargetSetup_Original (desc, renderer, a3, a4);
+}
+
+void
+__fastcall
+PlayerInputBits_Detour (void* input)
+{
+  PlayerInputBits_Original (input);
+
+  if (input != nullptr)
+    PodKeys_Apply (static_cast <uint8_t *> (input));
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//////////////////////////////////////////////////////////////////////////////
+
+// call rel32 from 'site' to 'target', NOP-padding the remainder of 'len'
+void
+WriteCall (uint8_t* site, const void* target, size_t len)
+{
+  WriteJump (site, target, len);
+  WriteByte (site, 0xE8);
+}
+
+// Key icons: each place that builds a key's icon name does
+//   mov r9d,eax (the key number) | lea r8,["key_%03d"]   (10 bytes)
+// and calls this instead, which uses the middle mouse icon for the mouse buttons.
+uint8_t*
+BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
+{
+  auto* stub = e.p;
+
+  e.bytes ({ 0x44, 0x8B, 0xC8 });                    // mov r9d, eax
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (key_fmt);   // lea r8,  [key_fmt]
+  e.cmp_byte0 (&cave->mouse_bind);
+  auto* off = e.jcc8 (cc_e);
+
+  uint8_t* hit [std::size (mouse_buttons)] = { };
+
+  for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+  {
+    e.bytes ({ 0x3D }); e.i32 (mouse_buttons [i].number); // cmp eax, number
+    hit [i] = e.jcc8 (cc_e);
+  }
+
+  e.bind8 (off);
+  e.bytes ({ 0xC3 });                                // ret
+
+  for (auto* h : hit)
+    e.bind8 (h);
+
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (mouse_icon); // lea r8, [mouse_icon]
+  e.bytes ({ 0xC3 });                                // ret
+
+  return stub;
+}
+
+// Custom mouse cursor: replaces the game window's class cursor (the standard arrow), which
+//   Windows shows whenever the game shows the cursor.  Checked once per input update.
+struct {
+  HWND         hwnd           = nullptr; // Window the custom cursor is applied to
+  HCURSOR      original       = nullptr; // Its class cursor before that
+  HCURSOR      loaded         = nullptr;
+  std::wstring loaded_file;
+  std::wstring failed_file;              // Not retried every frame
+} custom_cursor_state;
+
+std::wstring
+CursorFilePath (const std::wstring& file)
+{
+  if (file.empty () || PathIsRelativeW (file.c_str ()) == FALSE)
+    return file;
+
+  std::wstring path = SK_GetConfigPath ();
+
+  if ((! path.empty ()) && path.back () != L'\\' && path.back () != L'/')
+    path += L'\\';
+
+  return path + file;
+}
+
+void
+UpdateCustomCursor (void)
+{
+  const bool want =
+    settings.custom_cursor && (! settings.cursor_file.empty ());
+
+  HWND hwnd = game_window.hWnd;
+
+  // Load (or reload) the cursor file
+  if (want && settings.cursor_file != custom_cursor_state.loaded_file && settings.cursor_file != custom_cursor_state.failed_file)
+  {
+    const std::wstring path =
+      CursorFilePath (settings.cursor_file);
+
+    if (HCURSOR loaded = LoadCursorFromFileW (path.c_str ()); loaded != nullptr)
+    {
+      if (custom_cursor_state.hwnd != nullptr)
+      {
+        SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (loaded));
+        SetCursor        (loaded);
+      }
+
+      if (custom_cursor_state.loaded != nullptr)
+        DestroyCursor (custom_cursor_state.loaded);
+
+      custom_cursor_state.loaded      = loaded;
+      custom_cursor_state.loaded_file = settings.cursor_file;
+      custom_cursor_state.failed_file.clear ();
+
+      SK_LOGi0 (L"Loaded the mouse cursor %ws", path.c_str ());
+    }
+
+    else
+    {
+      custom_cursor_state.failed_file = settings.cursor_file;
+
+      SK_LOGi0 (L"Could not load the mouse cursor %ws (error %u)", path.c_str (), GetLastError ());
+    }
+  }
+
+  const bool apply =
+    want && custom_cursor_state.loaded != nullptr && settings.cursor_file == custom_cursor_state.loaded_file && IsWindow (hwnd);
+
+  if (apply && custom_cursor_state.hwnd != hwnd)
+  {
+    // A new window: the previous one (if any) is gone or replaced
+    custom_cursor_state.original =
+      reinterpret_cast <HCURSOR> (SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.loaded)));
+    custom_cursor_state.hwnd = hwnd;
+
+    SetCursor (custom_cursor_state.loaded);
+  }
+
+  else if ((! apply) && custom_cursor_state.hwnd != nullptr)
+  {
+    if (IsWindow (custom_cursor_state.hwnd))
+    {
+      SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.original));
+      SetCursor        (custom_cursor_state.original);
+    }
+
+    custom_cursor_state.hwnd     = nullptr;
+    custom_cursor_state.original = nullptr;
+  }
+}
+
+// Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
+using InputUpdate_pfn = uint64_t (__fastcall *)(void*, void*, void*, void*);
+      InputUpdate_pfn
+      InputUpdate_Original = nullptr;
+
+uint64_t
+__fastcall
+InputUpdate_Detour (void* a, void* b, void* c, void* d)
+{
+  const uint64_t ret =
+    InputUpdate_Original (a, b, c, d);
+
+  UpdateCustomCursor ();
+
+  if (cave != nullptr && cave->mouse_bind)
+  {
+    static bool prev [std::size (mouse_buttons)] = { };
+
+    const bool mouse =
+      SK_IsGameWindowActive () && (! SK_ImGui_WantMouseCapture ());
+
+    for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+    {
+      const auto& button = mouse_buttons [i];
+
+      if (button.vkey == 0)
+        continue;
+
+      const bool held    = mouse && (SK_GetAsyncKeyState (button.vkey) & 0x8000) != 0;
+      const bool pressed = held  && (! prev [i]);
+
+      SetKeyBit (keys_held,    button.index, held);
+      SetKeyBit (keys_pressed, button.index, pressed);
+      SetKeyBit (keys_repeat,  button.index, pressed);
+
+      prev [i] = held;
+    }
+  }
+
+  return ret;
+}
+
+// Names: the key names are messages CORE_PC_KEY_### in a message (MCD) file, found by
+//   event id.  The mouse buttons' events are added to that file the first time one is
+//   looked up, in a copy of its message and event tables (the file is in the middle of
+//   a larger buffer, and all of its offsets are 32-bit, relative to its start).
+#pragma pack (push, 4)
+struct mcd_header_s    { uint32_t message_off, message_count, symbol_off, symbol_count,
+                                  glyph_off,   glyph_count,   font_off,   font_count,
+                                  event_off,   event_count; };
+struct mcd_message_s   { uint32_t paragraph_off, paragraph_count, sequence, event_id; };
+struct mcd_paragraph_s { uint32_t line_off, line_count, vpos, hpos, font; };
+struct mcd_line_s      { uint32_t letter_off, padding, letter_count, letter_count2; float below, horiz; };
+struct mcd_event_s     { uint32_t id, message; char name [32]; };
+struct mcd_symbol_s    { uint16_t font, character; uint32_t glyph; };
+#pragma pack (pop)
+
+constexpr uint16_t Letter_Space = 0x8001; // followed by the font
+constexpr uint16_t Letter_End   = 0x8000;
+
+using MessageLookup_pfn = int32_t (__fastcall *)(uint8_t* mcd, uint32_t event_id);
+      MessageLookup_pfn
+      MessageLookup_Original = nullptr;
+
+uint32_t                mouse_event_ids [std::size (mouse_buttons)] = { };
+std::mutex              mcd_lock;
+std::vector <uint8_t *> mcd_seen; // Files already checked (and extended, if they hold key names)
+
+void
+AddMouseNames_Impl (uint8_t* mcd)
+{
+  {
+    auto* hdr = reinterpret_cast <mcd_header_s *> (mcd);
+
+    if ( hdr->message_count == 0 || hdr->message_count > 65536 ||
+         hdr->event_count   == 0 || hdr->event_count   > 65536 ||
+         hdr->symbol_count  == 0 || hdr->symbol_count  > 65536 )
+      return;
+
+    auto* messages = reinterpret_cast <mcd_message_s *> (mcd + hdr->message_off);
+    auto* events   = reinterpret_cast <mcd_event_s   *> (mcd + hdr->event_off);
+    auto* symbols  = reinterpret_cast <mcd_symbol_s  *> (mcd + hdr->symbol_off);
+
+    // Only the file with the key names; its "Space" name is the template
+    const uint32_t template_id = MessageEventId ("CORE_PC_KEY_069");
+    const mcd_event_s* tmpl    = nullptr;
+
+    for (uint32_t i = 0; i < hdr->event_count; ++i)
+    {
+      for (auto id : mouse_event_ids)
+        if (events [i].id == id)
+          return; // Already has them
+
+      if (events [i].id == template_id)
+        tmpl = &events [i];
+    }
+
+    if (tmpl == nullptr || tmpl->message >= hdr->message_count)
+      return;
+
+    const auto& tmsg  = messages [tmpl->message];
+    const auto* tpara = reinterpret_cast <mcd_paragraph_s *> (mcd + tmsg.paragraph_off);
+    const auto* tline = reinterpret_cast <mcd_line_s      *> (mcd + tpara->line_off);
+    const auto* tlets = reinterpret_cast <uint16_t        *> (mcd + tline->letter_off);
+
+    if (tlets [0] >= hdr->symbol_count)
+      return;
+
+    const uint16_t font = symbols [tlets [0]].font;
+
+    // Letters: (symbol, kerning) pairs, spaces as (Letter_Space, font), then Letter_End
+    std::vector <uint16_t> letters [std::size (mouse_buttons)];
+
+    for (size_t n = 0; n < std::size (mouse_buttons); ++n)
+    {
+      for (const char* c = mouse_buttons [n].name; *c != '\0'; ++c)
+      {
+        if (*c == ' ')
+        {
+          letters [n].push_back (Letter_Space);
+          letters [n].push_back (font);
+          continue;
+        }
+
+        uint32_t found = UINT32_MAX;
+
+        for (uint32_t s = 0; s < hdr->symbol_count; ++s)
+        {
+          if (symbols [s].character == static_cast <uint16_t> (*c))
+          {
+            found = s;
+
+            if (symbols [s].font == font)
+              break;
+          }
+        }
+
+        if (found != UINT32_MAX)
+        {
+          letters [n].push_back (static_cast <uint16_t> (found));
+          letters [n].push_back (0);
+        }
+      }
+
+      letters [n].push_back (Letter_End);
+    }
+
+    uint32_t sequence = 0;
+
+    for (uint32_t i = 0; i < hdr->message_count; ++i)
+      sequence = std::max (sequence, messages [i].sequence);
+
+    // Layout of the new block
+    constexpr size_t N = std::size (mouse_buttons);
+
+    auto Align = [](size_t x) { return (x + 15) & ~static_cast <size_t> (15); };
+
+    const size_t message_bytes   = Align ((hdr->message_count + N) * sizeof (mcd_message_s));
+    const size_t event_bytes     = Align ((hdr->event_count   + N) * sizeof (mcd_event_s));
+    const size_t paragraph_bytes = Align (N * sizeof (mcd_paragraph_s));
+    const size_t line_bytes      = Align (N * sizeof (mcd_line_s));
+          size_t letter_bytes    = 0;
+
+    for (auto& l : letters)
+      letter_bytes += Align (l.size () * sizeof (uint16_t));
+
+    const size_t total =
+      message_bytes + event_bytes + paragraph_bytes + line_bytes + letter_bytes;
+
+    uint8_t* block =
+      AllocAbove (reinterpret_cast <uintptr_t> (mcd), total);
+
+    if (block == nullptr)
+    {
+      SK_LOGi0 (L"Could not allocate memory for the mouse button names");
+      return;
+    }
+
+    auto Offset = [&](const void* p) -> uint32_t
+    {
+      return static_cast <uint32_t> (static_cast <const uint8_t *> (p) - mcd);
+    };
+
+    auto* new_messages   = reinterpret_cast <mcd_message_s   *> (block);
+    auto* new_events     = reinterpret_cast <mcd_event_s     *> (block + message_bytes);
+    auto* new_paragraphs = reinterpret_cast <mcd_paragraph_s *> (block + message_bytes + event_bytes);
+    auto* new_lines      = reinterpret_cast <mcd_line_s      *> (block + message_bytes + event_bytes + paragraph_bytes);
+    auto* new_letters    =                                       block + message_bytes + event_bytes + paragraph_bytes + line_bytes;
+
+    memcpy (new_messages, messages, hdr->message_count * sizeof (mcd_message_s));
+
+    mcd_event_s added [N] = { };
+
+    for (size_t n = 0; n < N; ++n)
+    {
+      memcpy (new_letters, letters [n].data (), letters [n].size () * sizeof (uint16_t));
+
+      new_lines [n]               = *tline;
+      new_lines [n].letter_off    = Offset (new_letters);
+      new_lines [n].letter_count  = static_cast <uint32_t> (letters [n].size ());
+      new_lines [n].letter_count2 = static_cast <uint32_t> (letters [n].size ());
+
+      new_paragraphs [n]            = *tpara;
+      new_paragraphs [n].line_off   = Offset (&new_lines [n]);
+      new_paragraphs [n].line_count = 1;
+
+      auto& msg = new_messages [hdr->message_count + n];
+
+      msg.paragraph_off   = Offset (&new_paragraphs [n]);
+      msg.paragraph_count = 1;
+      msg.sequence        = sequence + 1 + static_cast <uint32_t> (n);
+      msg.event_id        = mouse_event_ids [n];
+
+      added [n].id      = mouse_event_ids [n];
+      added [n].message = hdr->message_count + static_cast <uint32_t> (n);
+
+      snprintf (added [n].name, sizeof (added [n].name), "CORE_PC_KEY_%03u", mouse_buttons [n].number);
+
+      new_letters += Align (letters [n].size () * sizeof (uint16_t));
+    }
+
+    // Events stay sorted by id, as in the file
+    std::vector <mcd_event_s> merged (events, events + hdr->event_count);
+    merged.insert (merged.end (), added, added + N);
+
+    std::stable_sort (merged.begin (), merged.end (),
+      [](const mcd_event_s& x, const mcd_event_s& y) { return x.id < y.id; });
+
+    memcpy (new_events, merged.data (), merged.size () * sizeof (mcd_event_s));
+
+    // Offsets before counts: the new tables begin with copies of the old ones,
+    //   so any reader sees a consistent table at every step
+    hdr->message_off = Offset (new_messages);
+    hdr->event_off   = Offset (new_events);
+
+    MemoryBarrier ();
+
+    hdr->message_count += static_cast <uint32_t> (N);
+    hdr->event_count   += static_cast <uint32_t> (N);
+
+    SK_LOGi0 (L"Added the mouse button names to the key name messages @ %p", mcd);
+  }
+}
+
+bool
+AddMouseNames_Guarded (uint8_t* mcd)
+{
+  __try
+  {
+    AddMouseNames_Impl (mcd);
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+void
+AddMouseNames (uint8_t* mcd)
+{
+  std::scoped_lock lock (mcd_lock);
+
+  if (std::find (mcd_seen.begin (), mcd_seen.end (), mcd) != mcd_seen.end ())
+    return;
+
+  mcd_seen.push_back (mcd);
+
+  if (! AddMouseNames_Guarded (mcd))
+    SK_LOGi0 (L"Could not add the mouse button names to the messages @ %p", mcd);
+}
+
+int32_t
+__fastcall
+MessageLookup_Detour (uint8_t* mcd, uint32_t event_id)
+{
+  if (mcd != nullptr && cave != nullptr && cave->mouse_bind)
+  {
+    for (auto id : mouse_event_ids)
+    {
+      if ((event_id & 0x7FFFFFFFU) == id)
+      {
+        AddMouseNames (mcd);
+        break;
+      }
+    }
+  }
+
+  return
+    MessageLookup_Original (mcd, event_id);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Pod selector HUD: the arrow in its slide animation
+//
+//  HUD + 0xA0 -> widget;  widget + 0x40 = animation player;  player + 0x08 -> animation set
+//  set + 0x80 = 1 when loaded;  set + 0xC8 -> animations, set + 0xD8 = their count
+//  animation (0x58 bytes):  + 0x08 id,  + 0x20 parts it moves (0xFF-terminated),  + 0x50 part count
+//
+//  Animation 7 moves the icon (slides in from the left) and the right arrow's highlight;
+//    animation 8 moves only the icon (slides in from the right).  Animation 7 keeps only the parts
+//    that animation 8 also moves.
+//////////////////////////////////////////////////////////////////////////////
+using PodHudUpdate_pfn = void* (__fastcall *)(void* hud);
+      PodHudUpdate_pfn PodHudUpdate_Original = nullptr;
+
+constexpr size_t PodAnim_Size     = 0x58;
+constexpr size_t PodAnim_MaxParts = 0x30;
+
+struct {
+  uint8_t* set                          = nullptr; // The animation set changed below
+  uint8_t* anim                         = nullptr; // Its animation 7
+  uint8_t  parts [PodAnim_MaxParts]     = { };     // and that animation's original parts
+  uint8_t  count                        = 0;
+  bool     patched                      = false;
+} pod_arrow;
+
+void
+PodArrow_Update (uint8_t* hud)
+{
+  auto* widget = *reinterpret_cast <uint8_t **> (hud + 0xA0);
+
+  if (widget == nullptr)
+    return;
+
+  auto* set = *reinterpret_cast <uint8_t **> (widget + 0x40 + 0x08);
+
+  if (set == nullptr || *reinterpret_cast <uint32_t *> (set + 0x80) != 1)
+    return;
+
+  auto*  anims = *reinterpret_cast <uint8_t **> (set + 0xC8);
+  size_t count = *reinterpret_cast <size_t   *> (set + 0xD8);
+
+  if (anims == nullptr || count > 64)
+    return;
+
+  uint8_t *slide_left  = nullptr,
+          *slide_right = nullptr;
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    uint8_t* anim = anims + i * PodAnim_Size;
+
+    if (anim [0x08] == 7) slide_left  = anim;
+    if (anim [0x08] == 8) slide_right = anim;
+  }
+
+  if ( slide_left            == nullptr || slide_right           == nullptr ||
+       slide_left  [0x50] > PodAnim_MaxParts || slide_right [0x50] > PodAnim_MaxParts )
+    return;
+
+  const bool want = settings.pod_order;
+
+  // A new animation set (the HUD was loaded again): nothing of ours in it
+  if (set != pod_arrow.set || slide_left != pod_arrow.anim)
+  {
+    pod_arrow.set     = set;
+    pod_arrow.anim    = slide_left;
+    pod_arrow.count   = slide_left [0x50];
+    pod_arrow.patched = false;
+
+    memcpy (pod_arrow.parts, slide_left + 0x20, PodAnim_MaxParts);
+  }
+
+  if (want == pod_arrow.patched)
+    return;
+
+  if (want)
+  {
+    uint8_t parts [PodAnim_MaxParts];
+    uint8_t kept = 0;
+
+    memset (parts, 0xFF, sizeof (parts));
+
+    for (uint8_t i = 0; i < pod_arrow.count; ++i)
+    {
+      const uint8_t part = pod_arrow.parts [i];
+
+      if (memchr (slide_right + 0x20, part, slide_right [0x50]) != nullptr)
+        parts [kept++] = part;
+    }
+
+    memcpy (slide_left + 0x20, parts, PodAnim_MaxParts);
+            slide_left  [0x50] = kept;
+  }
+
+  else
+  {
+    memcpy (slide_left + 0x20, pod_arrow.parts, PodAnim_MaxParts);
+            slide_left  [0x50] = pod_arrow.count;
+  }
+
+  pod_arrow.patched = want;
+}
+
+void
+PodArrow_UpdateSafe (void* hud)
+{
+  __try {
+    PodArrow_Update (static_cast <uint8_t *> (hud));
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+void*
+__fastcall
+PodHudUpdate_Detour (void* hud)
+{
+  if (hud != nullptr)
+    PodArrow_UpdateSafe (hud);
+
+  return
+    PodHudUpdate_Original (hud);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse sensitivity is on the scale of Source engine games: 1.0 turns the camera 0.022
+//   degrees per mouse count, at the game's usual 50 degree field of view (it turns slower
+//     when zoomed in). The camera stick turns 2.5 degrees per 60 Hz frame per 800 of it.
+constexpr float DegreesPerCount        = 0.022f;
+constexpr float MouseScalePerUnit      = DegreesPerCount * 800.0f / 2.5f; // 7.04
+
+// Without the game's sensitivity divided out, its default Horizontal one (8: 0.82) stays in
+constexpr float GameDefaultSensitivity = 0.82f;
+
+// The scale before this one: 1.0 was 100 per count with the game's default, 0.256 degrees
+constexpr float OldSensitivityToNew    = 100.0f * GameDefaultSensitivity / MouseScalePerUnit;
+
+void
+ApplySettings (void)
+{
+  if (! initialized)
+    return;
+
+  if (cave != nullptr)
+  {
+    cave->no_double_tap = settings.no_double_tap_dodge     ? 1 : 0;
+    cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
+    cave->menu_repeat   = (settings.menu_repeat && has_repeat) ? 1 : 0;
+    cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
+                                 / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
+  }
+
+  if (has_pod)
+  {
+    WriteByte (site_pod1.addr, settings.no_mouse_pod_fire ? 0xEB : 0x74);
+    WriteByte (site_pod2.addr, settings.no_mouse_pod_fire ? 0xEB : 0x74);
+  }
+
+  if (has_taunt)
+    WriteByte (site_taunt.addr, settings.no_hold_taunt ? 0xEB : 0x77);
+
+  if (has_threshold)
+    WriteByte (site_threshold.addr, (settings.camera_fix && has_camera) ? 0xEB : 0x73);
+
+  if (has_mmb)
+  {
+    WriteByte (site_mmb1.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+    WriteByte (site_mmb2.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+  }
+
+  if (has_mmbrun)
+    WriteByte (site_mmbrun.addr, settings.no_mmb_autorun ? 0xEB : 0x74);
+
+  if (has_cursor)
+  {
+    static constexpr uint8_t nop8 [8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const uint8_t* code = settings.center_cursor ? nop8 : cursor_orig [i];
+
+      if (memcmp (cursor_store [i], code, 8) != 0)
+        WriteCode (cursor_store [i], code, 8);
+
+      // Restored to the middle of the window (the game recomputes these once the stores run again)
+      if (settings.center_cursor)
+        *cursor_frac [i] = 0.5f;
+    }
+  }
+
+  if (has_lockpos)
+  {
+    const int32_t disp =
+      settings.fix_lock_cursor ? lockpos_fixed_disp : lockpos_orig_disp;
+
+    if (memcmp (site_lockpos.addr + 2, &disp, sizeof (disp)) != 0)
+      WriteCode (site_lockpos.addr + 2, &disp, sizeof (disp));
+  }
+
+  if (has_podorder)
+  {
+    const bool swap = settings.pod_order;
+
+    // The wheel's two calls trade handlers
+    patch_site_s* wheel [2] = { &site_wheel1, &site_wheel2 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const int32_t rel =
+        static_cast <int32_t> (wheel_target [swap ? 1 - i : i] - (wheel [i]->addr + 5));
+
+      if (memcmp (wheel [i]->addr + 1, &rel, sizeof (rel)) != 0)
+        WriteCode (wheel [i]->addr + 1, &rel, sizeof (rel));
+    }
+
+    // The D-Pad's Left and Right trade input bits
+    WriteByte (site_padstep.addr,        swap ? padstep_orig [1] : padstep_orig [0]);
+    WriteByte (site_padstep.addr + 0x53, swap ? padstep_orig [0] : padstep_orig [1]);
+
+    // je -> jne: the other slide animation
+    WriteByte (site_podslide.addr, swap ? 0x85 : 0x84);
+  }
+
+  if (has_mouse)
+  {
+    const bool enable = settings.mouse_bindable;
+
+    cave->mouse_bind = enable ? 1 : 0;
+
+    for (const auto& button : mouse_buttons)
+    {
+      const uint32_t index = enable ? button.index : KeyIndex_None;
+
+      if (key_table [button.number] != index)
+        WriteCode (&key_table [button.number], &index, sizeof (index));
+
+      // Nothing sets the extra buttons' bits any more
+      if ((! enable) && button.vkey != 0)
+      {
+        SetKeyBit (keys_held,    button.index, false);
+        SetKeyBit (keys_pressed, button.index, false);
+        SetKeyBit (keys_repeat,  button.index, false);
+      }
+    }
+  }
+}
+
+void
+LoadSettings (void)
+{
+  auto Bool = [](const wchar_t* key, const wchar_t* desc, bool& value) -> sk::ParameterBool*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (desc));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! p->load (value))
+          p->store (value);
+
+    return p;
+  };
+
+  auto Float = [](const wchar_t* key, const wchar_t* desc, float& value) -> sk::ParameterFloat*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterFloat *> (far_factory->create_parameter <float> (desc));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! p->load (value))
+          p->store (value);
+
+    return p;
+  };
+
+  auto Key = [](const wchar_t* key, SK_Keybind& binding) -> sk::ParameterStringW*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterStringW *> (far_factory->create_parameter <std::wstring> (L"Keybind"));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! static_cast <sk::iParameter *> (p)->load ())
+    {
+      binding.parse ();
+      p->store (binding.human_readable);
+    }
+
+    binding.human_readable = p->get_value ();
+    binding.parse ();
+
+    return p;
+  };
+
+  settings.ini.no_double_tap_dodge = Bool  (L"DisableDoubleTapDodge",   L"Disable Double-Tap Dodge",   settings.no_double_tap_dodge);
+  settings.ini.no_hold_taunt       = Bool  (L"DisableHoldTaunt",        L"Disable Hold-to-Taunt",      settings.no_hold_taunt);
+  settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
+  settings.ini.no_mmb_camera_reset = Bool  (L"DisableMiddleMouseCameraReset", L"Disable Middle Mouse Reset Camera", settings.no_mmb_camera_reset);
+  settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
+  settings.ini.center_cursor       = Bool  (L"CenterMenuCursor",              L"Center the Cursor in Menus",        settings.center_cursor);
+  settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
+  settings.ini.custom_cursor       = Bool  (L"CustomCursor",                 L"Use a Custom Mouse Cursor",         settings.custom_cursor);
+
+  settings.ini.cursor_file =
+    dynamic_cast <sk::ParameterStringW *> (far_factory->create_parameter <std::wstring> (L"Custom Mouse Cursor File"));
+
+  settings.ini.cursor_file->register_to_ini (far_prefs, NIER_INPUT_SECTION, L"CustomCursorFile");
+
+  if (! static_cast <sk::iParameter *> (settings.ini.cursor_file)->load ())
+    settings.ini.cursor_file->store (settings.cursor_file);
+
+  settings.cursor_file = settings.ini.cursor_file->get_value ();
+  settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
+  // MouseSensitivity was on the old scale: carry it over once
+  if (far_prefs->contains_section (NIER_INPUT_SECTION))
+  {
+    auto& sec =
+      far_prefs->get_section (NIER_INPUT_SECTION);
+
+    if (sec.contains_key (L"MouseSensitivity"))
+    {
+      if (! sec.contains_key (L"MouseCameraSensitivity"))
+      {
+        const float old_value =
+          static_cast <float> (_wtof (sec.get_cvalue (L"MouseSensitivity").c_str ()));
+
+        if (old_value > 0.0f)
+          settings.mouse_sensitivity =
+            std::clamp (std::roundf (old_value * OldSensitivityToNew * 100.0f) / 100.0f, 0.1f, 100.0f);
+      }
+
+      sec.remove_key (L"MouseSensitivity");
+    }
+  }
+
+  settings.ini.mouse_sensitivity   = Float (L"MouseCameraSensitivity",  L"Mouse Camera Sensitivity (Source Scale)", settings.mouse_sensitivity);
+  settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
+  settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
+  settings.ini.menu_repeat         = Bool  (L"TimeBasedMenuRepeat",     L"Menu Key Repeat Independent of Frame Rate", settings.menu_repeat);
+  settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
+#endif
+  settings.ini.taunt_key           = Key   (L"TauntKey",                settings.taunt_key);
+  settings.ini.pod_next_key        = Key   (L"NextPodProgramKey",       settings.pod_next_key);
+  settings.ini.pod_prev_key        = Key   (L"PreviousPodProgramKey",   settings.pod_prev_key);
+}
+
+} // namespace
+
+
+void
+SK_FAR_Input_Init (void)
+{
+  if (initialized)
+    return;
+
+  initialized = true;
+
+  LoadSettings ();
+
+  sse41 =
+    IsProcessorFeaturePresent (PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+
+  const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
+
+  const bool found_dodge   = FindSite (site_dodge);
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  const bool found_suicide = FindSite (site_suicide);
+#endif
+  const bool found_mouse   = FindSite (site_mouse);
+  const bool found_turn    = FindSite (site_turn);
+                             FindSite (site_frametime); // Optional: frame-rate independent mouse
+                             FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
+  const bool found_camera  = FindSite (site_camera);
+  const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
+  const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
+  const bool found_taunt   = FindSite (site_taunt);
+  const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
+  const bool found_mmbrun  = FindSite (site_mmbrun);
+  const bool found_cursor  = FindSite (site_cursor);
+
+  if (found_cursor)
+  {
+    cursor_store [0] = site_cursor.addr + 0x0B;
+    cursor_store [1] = site_cursor.addr + 0x34;
+
+    for (int i = 0; i < 2; ++i)
+    {
+      memcpy (cursor_orig [i], cursor_store [i], 8);
+      cursor_frac [i] = reinterpret_cast <float *> (DecodeRipTarget (cursor_store [i], 4, 8));
+    }
+
+    has_cursor = true;
+  }
+
+  const bool found_lockpos = FindSite (site_lockpos);
+  const bool found_input  = FindSite (site_input);
+  const bool found_keytbl  = FindSite (site_keytbl);
+  const bool found_keyupd  = FindSite (site_keyupd);
+  const bool found_msgfind = FindSite (site_msgfind);
+
+  uint8_t* key_fmt    = FindString ("key_%03d"); // Key icon names
+  uint8_t* mouse_icon = FindString ("key_a03");  // The middle mouse button's icon
+
+  // The places that build key icon names: mov r9d,eax | lea r8,[key_fmt]
+  std::vector <uint8_t *> icon_sites;
+
+  if (key_fmt != nullptr)
+  {
+    std::vector <uint8_t> bytes, mask;
+    ParsePattern ("44 8B C8 4C 8D 05", bytes, mask);
+
+    for ( uint8_t* p = ScanCode (bytes, mask);
+                   p != nullptr;
+                   p = ScanCode (bytes, mask, p + 1) )
+    {
+      if (DecodeRipTarget (p + 3, 3, 7) == key_fmt)
+        icon_sites.push_back (p);
+    }
+  }
+
+  SK_LOGi0 ( L"Signature scan took %.2f ms",
+               static_cast <double> (SK_QueryPerf ().QuadPart - scan_start) * 1000.0 /
+               static_cast <double> (SK_PerfFreq) );
+
+  uint8_t* anchor =
+    site_dodge.addr  != nullptr ? site_dodge.addr  :
+    site_mouse.addr  != nullptr ? site_mouse.addr  :
+    site_camera.addr != nullptr ? site_camera.addr : nullptr;
+
+  if (anchor != nullptr)
+  {
+    auto* mem =
+      AllocNear (reinterpret_cast <uintptr_t> (anchor), 4096);
+
+    if (mem == nullptr)
+      SK_LOGi0 (L"Could not allocate memory near the executable!");
+
+    else
+    {
+      cave = reinterpret_cast <cave_data_s *> (mem);
+
+      *cave = { };
+
+      for (auto& m : cave->sign_mask) m = 0x80000000;
+
+      cave->deadzone    = 200.0f;
+      cave->mouse_scale = 100.0f;
+
+      cave->min_frame_time  = 0.05f; // Never divide by zero (paused); 1.0 = 60 FPS
+      cave->min_sensitivity = 0.05f; // The game's lowest is 0.1
+
+      emitter_s e;
+                e.p = mem + 256;
+
+      // Input polling (and Taunt key) needs the player input update hook
+      if (found_input)
+      {
+        has_input =
+          MH_OK == SK_CreateFuncHook ( L"NieR:Automata Player Input Update",
+                                         site_input.addr,
+                                         PlayerInputUpdate_Detour,
+                static_cast_p2p <void> (&PlayerInputUpdate_Original) );
+
+        if (has_input)
+          MH_QueueEnableHook (site_input.addr);
+      }
+
+      if (found_dodge && has_input)
+      {
+        auto* stub = BuildDodgeStub (e, site_dodge.addr);
+        WriteJump (site_dodge.addr, stub);
+        has_dodge = true;
+      }
+
+#if 0 // Self-Destruct is the game's "B-Mode" key
+      if (found_suicide && has_input)
+      {
+        auto* stub = BuildSuicideStub (e, site_suicide.addr);
+        WriteJump (site_suicide.addr, stub);
+        has_suicide = true;
+      }
+#endif
+
+      if (found_mouse && found_turn && found_camera && sse41)
+      {
+        auto* mouse  = BuildMouseStub  (e, site_mouse.addr);
+        auto* turn   = BuildTurnStub   (e, site_turn.addr);
+        auto* camera = BuildCameraStub (e, site_camera.addr);
+
+        WriteJump (site_mouse.addr,  mouse,  8);
+        WriteJump (site_turn.addr,   turn,  17);
+        WriteJump (site_camera.addr, camera, 5);
+
+        has_camera = true;
+      }
+
+      if (found_repeat && site_frametime.addr != nullptr)
+      {
+        auto* kb  = BuildRepeatStub (e, site_kbrepeat.addr,  false);
+        auto* pad = BuildRepeatStub (e, site_padrepeat.addr, true);
+
+        WriteJump (site_kbrepeat.addr,  kb,  0x2C);
+        WriteJump (site_padrepeat.addr, pad, 0x29);
+
+        has_repeat = true;
+      }
+
+      // call qword ptr [rip+disp] -> call through the cave's GetClientRect pointer
+      if (found_lockpos && site_lockpos.addr [0] == 0xFF && site_lockpos.addr [1] == 0x15)
+      {
+        cave->client_rect_fn =
+          reinterpret_cast <void *> (
+            GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetClientRect")
+          );
+
+        const intptr_t disp =
+          reinterpret_cast <uint8_t *> (&cave->client_rect_fn) - (site_lockpos.addr + 6);
+
+        if (cave->client_rect_fn != nullptr && disp == static_cast <int32_t> (disp))
+        {
+          memcpy (&lockpos_orig_disp, site_lockpos.addr + 2, sizeof (int32_t));
+          lockpos_fixed_disp = static_cast <int32_t> (disp);
+          has_lockpos        = true;
+        }
+      }
+
+      if ( found_keytbl && found_keyupd && found_msgfind &&
+           mouse_icon != nullptr && (! icon_sites.empty ()) && icon_sites.size () <= 8 )
+      {
+        uint8_t* table     = DecodeRipTarget (site_keytbl.addr +  3, 3, 7);
+        uint8_t* pressed   = DecodeRipTarget (site_keytbl.addr + 10, 3, 7);
+        uint8_t* table_end = DecodeRipTarget (site_keytbl.addr + 17, 3, 7);
+
+        key_table      = reinterpret_cast <uint32_t *> (table);
+        key_table_size = static_cast <size_t> (table_end - table) / sizeof (uint32_t);
+        keys_pressed   = reinterpret_cast <uint32_t *> (pressed);
+        keys_held      = keys_pressed - 0x30 / sizeof (uint32_t);
+        keys_repeat    = keys_pressed + 0x18 / sizeof (uint32_t);
+
+        // The key numbers must be unused (or already ours), the key indices must fit the arrays
+        bool usable = key_table_size <= 256;
+
+        for (const auto& button : mouse_buttons)
+        {
+          usable &= button.number < key_table_size && button.index < 192 &&
+                   ( key_table [button.number] == KeyIndex_None ||
+                     key_table [button.number] == button.index );
+        }
+
+        if (! usable)
+          SK_LOGi0 (L"The key table is not as expected; no mouse buttons in the game's key bindings");
+
+        else
+        {
+          for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+          {
+            char                           event_name [32] = { };
+            snprintf (event_name, sizeof (event_name), "CORE_PC_KEY_%03u", mouse_buttons [i].number);
+            mouse_event_ids [i] = MessageEventId (event_name);
+          }
+
+          const bool hooked =
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Update",
+                                           site_keyupd.addr,
+                                           InputUpdate_Detour,
+                  static_cast_p2p <void> (&InputUpdate_Original) ) &&
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Lookup",
+                                           site_msgfind.addr,
+                                           MessageLookup_Detour,
+                  static_cast_p2p <void> (&MessageLookup_Original) );
+
+          if (hooked)
+          {
+            MH_QueueEnableHook (site_keyupd.addr);
+            MH_QueueEnableHook (site_msgfind.addr);
+
+            auto* stub = BuildIconStub (e, key_fmt, mouse_icon);
+
+            for (auto* site : icon_sites)
+              WriteCall (site, stub, 10);
+
+            has_mouse = true;
+
+            SK_LOGi0 (L"Key table @ %p (%zu keys), key arrays @ %p, %zu key icon sites",
+                        key_table, key_table_size, keys_held, icon_sites.size ());
+          }
+        }
+      }
+
+      SK_ReleaseAssert (e.p < mem + 4096);
+
+      FlushInstructionCache (GetCurrentProcess (), mem, 4096);
+    }
+  }
+
+  has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
+  has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
+
+  has_threshold = FindSite (site_threshold) && site_threshold.addr [0] == 0x73;
+  has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
+  has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
+
+  // Pod program selection
+  {
+    const bool found_wheel   = FindSite (site_wheel1) && FindSite (site_wheel2);
+    const bool found_padstep = FindSite (site_padstep);
+    const bool found_slide   = FindSite (site_podslide);
+    const bool found_podhud  = FindSite (site_podhud);
+
+    // cmp [rax+1C4h],edi (next) ... cmp [rax+1E0h],edi (previous)
+    const bool padstep_ok =
+      found_padstep && site_padstep.addr [-2]   == 0x39 && site_padstep.addr [-1]   == 0xB8 &&
+                       site_padstep.addr [0x51] == 0x39 && site_padstep.addr [0x52] == 0xB8 &&
+                       site_padstep.addr [0]    != site_padstep.addr [0x53];
+
+    if ( found_wheel && padstep_ok && found_slide &&
+         site_podslide.addr [-1] == 0x0F && site_podslide.addr [0] == 0x84 )
+    {
+      wheel_target [0] = DecodeRipTarget (site_wheel1.addr, 1, 5);
+      wheel_target [1] = DecodeRipTarget (site_wheel2.addr, 1, 5);
+      padstep_orig [0] = site_padstep.addr [0];
+      padstep_orig [1] = site_padstep.addr [0x53];
+
+      has_podorder = true;
+
+      if (found_podhud)
+      {
+        has_podarrow =
+          MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector HUD",
+                                         site_podhud.addr,
+                                         PodHudUpdate_Detour,
+                static_cast_p2p <void> (&PodHudUpdate_Original) );
+
+        if (has_podarrow)
+          MH_QueueEnableHook (site_podhud.addr);
+      }
+    }
+
+    if (FindSite (site_podbits))
+    {
+      has_podkeys =
+        MH_OK == SK_CreateFuncHook ( L"NieR:Automata Player Input Bits",
+                                       site_podbits.addr,
+                                       PlayerInputBits_Detour,
+              static_cast_p2p <void> (&PlayerInputBits_Original) );
+
+      if (has_podkeys)
+        MH_QueueEnableHook (site_podbits.addr);
+
+      // Optional: without it, the selector restarts its fade-in on each key press
+      if (has_podkeys && FindSite (site_podhide))
+      {
+        if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector Hide Check",
+                                            site_podhide.addr,
+                                            PodSelectorHide_Detour,
+                   static_cast_p2p <void> (&PodSelectorHide_Original) ) )
+          MH_QueueEnableHook (site_podhide.addr);
+      }
+    }
+  }
+
+  // Always on: repairs render target sizes left short by a resolution change
+  if (FindSite (site_rtsetup))
+  {
+    has_rtsize =
+      MH_OK == SK_CreateFuncHook ( L"NieR:Automata Render Target Setup",
+                                     site_rtsetup.addr,
+                                     RenderTargetSetup_Detour,
+            static_cast_p2p <void> (&RenderTargetSetup_Original) );
+
+    if (has_rtsize)
+      MH_QueueEnableHook (site_rtsetup.addr);
+  }
+
+  SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
+             L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
+             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
+             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d",
+               has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize );
+
+  ApplySettings ();
+}
+
+
+bool
+SK_FAR_Input_MenuRepeatFixed (void)
+{
+  return initialized && cave != nullptr && cave->menu_repeat != 0;
+}
+
+bool
+SK_FAR_Input_ControlPanel (void)
+{
+  if (! initialized)
+    return false;
+
+  bool changed = false;
+
+  auto Keybinding =
+  [](SK_Keybind* binding, sk::ParameterStringW* param) -> bool
+  {
+    std::string label =
+      SK_WideCharToUTF8 (binding->human_readable);
+
+    if (label.empty ())
+      label = "(none)";
+
+    ImGui::PushID (binding->bind_name);
+
+    if (SK_ImGui_KeybindSelect (binding, label.c_str ()))
+      ImGui::OpenPopup (        binding->bind_name);
+
+    std::wstring original_binding =
+                            binding->human_readable;
+
+    SK_ImGui_KeybindDialog (binding);
+
+    ImGui::PopID ();
+
+    if (original_binding != binding->human_readable)
+    {
+      param->store (binding->human_readable);
+      return true;
+    }
+
+    return false;
+  };
+
+  auto Unavailable = [](bool available)
+  {
+    if (! available)
+    {
+      ImGui::SameLine     ();
+      ImGui::TextDisabled ("(not supported by this game version)");
+    }
+  };
+
+  // Key bindings, mouse buttons and sensitivity
+  if (ImGui::CollapsingHeader ("Keyboard & Mouse", ImGuiTreeNodeFlags_DefaultOpen))
+  {
+    ImGui::TreePush ("");
+
+    // Keys
+    ImGui::BeginGroup ();
+    ImGui::TextUnformatted ("Dodge");
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::TextUnformatted ("Self-Destruct");
+#endif
+    ImGui::TextUnformatted ("Taunt (A2)");
+    ImGui::TextUnformatted ("Next Pod Program");
+    ImGui::TextUnformatted ("Previous Pod Program");
+    ImGui::EndGroup   ();
+    ImGui::SameLine   (0.0f, 30.0f);
+    ImGui::BeginGroup ();
+    ImGui::BeginDisabled (! has_dodge);
+    changed |= Keybinding (&settings.dodge_key,   settings.ini.dodge_key);
+    ImGui::EndDisabled   ();
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::BeginDisabled (! has_suicide);
+    changed |= Keybinding (&settings.suicide_key, settings.ini.suicide_key);
+    ImGui::EndDisabled   ();
+#endif
+    ImGui::BeginDisabled (! has_input);
+    changed |= Keybinding (&settings.taunt_key,   settings.ini.taunt_key);
+    ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_podkeys);
+    changed |= Keybinding (&settings.pod_next_key, settings.ini.pod_next_key);
+    changed |= Keybinding (&settings.pod_prev_key, settings.ini.pod_prev_key);
+    ImGui::EndDisabled   ();
+    ImGui::EndGroup   ();
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Click a key to rebind it.\n\n"
+                          "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
+                          "the game's Alt + Right / Left (whose Alt cannot be rebound)." );
+
+    ImGui::Separator ();
+
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
+    {
+      changed = true;
+      settings.ini.mouse_bindable->store (settings.mouse_bindable);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
+                          "Actions bound to them have no key while this is off (bind them again)." );
+    Unavailable (has_mouse);
+
+    // Mouse camera
+    ImGui::BeginDisabled (! has_camera);
+    if (ImGui::Checkbox ("Raw-Input Mouse Camera", &settings.camera_fix))
+    {
+      changed = true;
+      settings.ini.camera_fix->store (settings.camera_fix);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
+                          "and the camera diving in on fast flicks.\n\n"
+                          "Requires a CPU with SSE4.1." );
+    Unavailable (has_camera);
+
+    if (settings.camera_fix && has_camera)
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 10.0f, "%.2f"))
+      {
+        changed = true;
+        settings.ini.mouse_sensitivity->store (settings.mouse_sensitivity);
+      }
+
+      if (ImGui::IsItemHovered () && site_sens.addr != nullptr)
+        ImGui::SetTooltip ( "The mouse ignores the game's Horizontal and Vertical camera sensitivity, "
+                            "which now only affect the gamepad.\n\n"
+                            "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees\n"
+                            "per mouse count, the same both ways. Ctrl+Click to type in a value." );
+
+      ImGui::TreePop ();
+    }
+
+    // Needs the per-frame input update hook (installed with the mouse button support)
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
+    {
+      changed = true;
+      settings.ini.custom_cursor->store (settings.custom_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+                          "shows the cursor.  Only this game's window is affected." );
+    Unavailable (has_mouse);
+
+    if (settings.custom_cursor && has_mouse)
+    {
+      ImGui::TreePush ("");
+
+      static char file [MAX_PATH * 3] = { };
+      static bool init                = false;
+
+      if (! init)
+      {
+        strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
+        init = true;
+      }
+
+      if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+      {
+        changed = true;
+        settings.cursor_file = SK_UTF8ToWideChar (file);
+        settings.ini.cursor_file->store (settings.cursor_file);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+                            "folder.  Press Enter to load it." );
+
+      if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+      }
+
+      ImGui::TreePop ();
+    }
+
+    ImGui::TreePop ();
+  }
+
+  // Changes to how the game itself behaves
+  if (ImGui::CollapsingHeader ("Fixes"))
+  {
+    ImGui::TreePush ("");
+
+    ImGui::BeginDisabled (! has_dodge);
+    if (ImGui::Checkbox ("Disable Double-Tap Dodge", &settings.no_double_tap_dodge))
+    {
+      changed = true;
+      settings.ini.no_double_tap_dodge->store (settings.no_double_tap_dodge);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
+    Unavailable (has_dodge);
+
+    ImGui::BeginDisabled (! has_taunt);
+    if (ImGui::Checkbox ("Disable Hold-Light-Attack Taunt", &settings.no_hold_taunt))
+    {
+      changed = true;
+      settings.ini.no_hold_taunt->store (settings.no_hold_taunt);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
+    Unavailable (has_taunt);
+
+    ImGui::BeginDisabled (! has_pod);
+    if (ImGui::Checkbox ("Disable Left + Right Mouse Pod Fire", &settings.no_mouse_pod_fire))
+    {
+      changed = true;
+      settings.ini.no_mouse_pod_fire->store (settings.no_mouse_pod_fire);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
+    Unavailable (has_pod);
+
+    ImGui::BeginDisabled (! has_mmb);
+    if (ImGui::Checkbox ("Disable Middle Mouse Reset Camera", &settings.no_mmb_camera_reset))
+    {
+      changed = true;
+      settings.ini.no_mmb_camera_reset->store (settings.no_mmb_camera_reset);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
+                          "in the game's settings (End by default) still does.\n\n"
+                          "Frees Mouse 3 for other actions in the game's key bindings." );
+    Unavailable (has_mmb);
+
+    ImGui::BeginDisabled (! has_mmbrun);
+    if (ImGui::Checkbox ("Disable Middle Mouse Auto-Run", &settings.no_mmb_autorun))
+    {
+      changed = true;
+      settings.ini.no_mmb_autorun->store (settings.no_mmb_autorun);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
+                          "Auto-Run in the game's settings (R by default) still does." );
+    Unavailable (has_mmbrun);
+
+    ImGui::BeginDisabled (! has_cursor);
+    if (ImGui::Checkbox ("Center the Mouse Cursor in Menus", &settings.center_cursor))
+    {
+      changed = true;
+      settings.ini.center_cursor->store (settings.center_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
+                          "in the middle of the game window instead of the top-left corner." );
+    Unavailable (has_cursor);
+
+    ImGui::BeginDisabled (! has_lockpos);
+    if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
+    {
+      changed = true;
+      settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+                          "window (shown for a moment in its bottom-right corner) instead of to its middle." );
+    Unavailable (has_lockpos);
+
+    ImGui::BeginDisabled (! has_podorder);
+    if (ImGui::Checkbox ("Consistent Pod Program Selection", &settings.pod_order))
+    {
+      changed = true;
+      settings.ini.pod_order->store (settings.pod_order);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Right selects the next Pod program (A -> B -> C) in both the Shortcuts wheel and the "
+                          "small selector in the bottom-left corner, with the keyboard and the D-Pad alike.\n\n"
+                          "The selector's new program slides in from the side that was pressed, and its arrows "
+                          "no longer light up (the game only lit the wrong one)." );
+    Unavailable (has_podorder);
+
+    ImGui::BeginDisabled (! has_repeat);
+    if (ImGui::Checkbox ("Menu Key Repeat Independent of Frame Rate", &settings.menu_repeat))
+    {
+      changed = true;
+      settings.ini.menu_repeat->store (settings.menu_repeat);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
+                          "so menus no longer need the 60 FPS limit." );
+    Unavailable (has_repeat);
+
+    ImGui::TreePop ();
+  }
+
+  if (changed)
+    ApplySettings ();
+
+  return changed;
+}
