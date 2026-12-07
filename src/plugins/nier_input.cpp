@@ -1,0 +1,5527 @@
+// This is an open source non-commercial project. Dear PVS-Studio, please check it.
+// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
+//
+// Copyright 2026  Special K contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sub license, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
+// NieR:Automata - Keyboard & Mouse input fixes (part of the FAR plug-in)
+//
+//  * Dedicated, rebindable Dodge key (and optionally no double-tap dodge)
+//  * (Disabled) Rebindable Self-Destruct key: the game already binds it on the keyboard as
+//      "B-Mode" (B by default, rebindable in its own key bindings)
+//  * Rebindable Taunt key (A2), and optionally no Hold-Light-Attack taunt
+//  * Rebindable Next / Previous Pod program keys (the game's own need Alt)
+//  * Optionally no Pod fire from Left + Right mouse button
+//  * Optionally no Reset Camera or auto-run from the middle mouse button
+//  * The mouse cursor appears in the middle of the window when menus show it
+//  * Optionally a custom mouse cursor (.cur / .ani) in place of the Windows arrow
+//  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
+//      artifacts on fast flicks) with a sensitivity slider
+//  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
+//
+// All code patches are installed once at start-up. Every patch branches into
+//   a stub that checks a flag, so toggling a setting only changes data, and
+//     with every setting off the stubs behave exactly like the original code.
+//
+
+#include <SpecialK/stdafx.h>
+
+#include <SpecialK/plugin/plugin_mgr.h>
+#include <SpecialK/plugin/nier.h>
+
+extern SK_LazyGlobal <sk::ParameterFactory> far_factory;
+extern iSK_INI*                             far_prefs;
+
+#define NIER_INPUT_SECTION L"FAR.Input"
+
+#ifndef __SK_SUBSYSTEM__
+#define __SK_SUBSYSTEM__ L"NieR Input"
+#endif
+
+namespace
+{
+
+//////////////////////////////////////////////////////////////////////////////
+// Tiny x86-64 code emitter for the stubs
+//////////////////////////////////////////////////////////////////////////////
+struct emitter_s
+{
+  uint8_t* p = nullptr;
+
+  void bytes (std::initializer_list <uint8_t> list)
+  {
+    for (auto b : list)
+      *p++ = b;
+  }
+
+  void i32 (int64_t v)
+  {
+    SK_ReleaseAssert (v >= INT32_MIN && v <= INT32_MAX);
+
+    const auto v32 =
+      static_cast <int32_t> (v);
+
+    memcpy (p, &v32, 4);
+            p +=      4;
+  }
+
+  // rel32 to an absolute target, measured from the end of this rel32
+  void rel32 (const volatile void* target)
+  {
+    i32 ( reinterpret_cast <intptr_t> (target) -
+         (reinterpret_cast <intptr_t> (p) + 4) );
+  }
+
+  // RIP-relative disp32; trailing = bytes of immediate following the disp32
+  void rip (const volatile void* target, int trailing = 0)
+  {
+    i32 ( reinterpret_cast <intptr_t> (target) -
+         (reinterpret_cast <intptr_t> (p) + 4 + trailing) );
+  }
+
+  void jmp  (const void* target)              { bytes ({ 0xE9 });             rel32 (target); }
+  void call (const void* target)              { bytes ({ 0xE8 });             rel32 (target); }
+  void jcc  (uint8_t cc, const void* target)  { bytes ({ 0x0F, static_cast <uint8_t> (0x80 | cc) }); rel32 (target); }
+
+  // Forward short jump, bound later
+  uint8_t* jcc8 (uint8_t cc)
+  {
+    bytes ({ static_cast <uint8_t> (0x70 | cc), 0x00 });
+    return p - 1;
+  }
+
+  // Forward near jump, bound later
+  uint8_t* jcc32 (uint8_t cc)
+  {
+    bytes ({ 0x0F, static_cast <uint8_t> (0x80 | cc) });
+    i32   (0);
+    return p - 4;
+  }
+
+  void bind8 (uint8_t* at)
+  {
+    const intptr_t d = p - (at + 1);
+    SK_ReleaseAssert (d >= INT8_MIN && d <= INT8_MAX);
+    *at = static_cast <uint8_t> (static_cast <int8_t> (d));
+  }
+
+  void bind32 (uint8_t* at)
+  {
+    const auto d =
+      static_cast <int32_t> (p - (at + 4));
+
+    memcpy (at, &d, 4);
+  }
+
+  // cmp byte ptr [rip+x], 0
+  void cmp_byte0 (const volatile void* x) { bytes ({ 0x80, 0x3D }); rip (x, 1); bytes ({ 0x00 }); }
+  // mov byte ptr [rip+x], 0
+  void clr_byte  (const volatile void* x) { bytes ({ 0xC6, 0x05 }); rip (x, 1); bytes ({ 0x00 }); }
+};
+
+constexpr uint8_t cc_b  = 0x2;
+constexpr uint8_t cc_e  = 0x4;
+constexpr uint8_t cc_ne = 0x5;
+constexpr uint8_t cc_be = 0x6;
+constexpr uint8_t cc_g  = 0xF;
+
+//////////////////////////////////////////////////////////////////////////////
+// Shared data, read by the stubs (lives in the near-allocated cave)
+//////////////////////////////////////////////////////////////////////////////
+struct alignas (16) cave_data_s
+{
+  float    camera_prev [4];        // desired eye - desired look-at, last frame
+  uint32_t sign_mask   [4];        // 0x80000000 x4
+  float    mouse_scale;            // 100 * sensitivity
+  float    deadzone;               // 200 (the game's camera stick deadzone)
+  void*    client_rect_fn;         // GetClientRect, called through by the cursor lock fix
+
+  volatile uint8_t dodge_held;     // Dodge key held
+  volatile uint8_t no_double_tap;  // Disable double-tap dodge
+  volatile uint8_t sd_held;        // Self-Destruct key held            (unused: see site_suicide)
+  volatile uint8_t sd_prev;        // Self-Destruct key held last frame (unused: see site_suicide)
+  volatile uint8_t camera_fix;     // Raw-input mouse camera
+  volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
+  volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
+  volatile uint8_t menu_repeat;    // Menu key repeat follows the game's time step
+  float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
+  float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by
+  volatile uint8_t debug_menu;     // Debug menu key pressed this frame (set by input, consumed by the opener)
+  volatile uint8_t fast_screens;   // Loading screens play their animations faster
+  volatile uint8_t pause_menu;     // Pause menu key armed (set by input, consumed by the pause decision)
+  uint8_t  pad2        [13];       // (80 bytes total)
+};
+
+static_assert (sizeof (cave_data_s) == 80);
+
+struct patch_site_s
+{
+  const char* name;
+  const char* pattern; // hex bytes, ?? = wildcard
+  ptrdiff_t   offset;  // patch address relative to match
+  uint8_t*    addr     = nullptr;
+};
+
+// Five cmp [r10+n],1 | jg dodge, then the "no dodge" path. The jumps' lengths differ between
+//   builds (NieRAutomataCompat.exe keeps 0 in r14d instead of ebp), see BuildDodgeStub.
+patch_site_s site_dodge   { "Dodge (double-tap)",        "41 83 7A 14 01 7F ?? 41 83 7A 30 01 7F ?? 41 83 7A 4C 01 7F ?? 41 83 7A 68 01 7F ?? 41 83 BA 84 00 00 00 01 7F", 0 };
+// Self-Destruct (L3 + R3 on gamepads) is already on the keyboard: the game calls it "B-Mode"
+//   in its key bindings (B by default, rebindable there).  Our own Self-Destruct key is not
+//   needed, so its code is kept but compiled out (#if 0) here and below.
+#if 0
+patch_site_s site_suicide { "Self-Destruct (L3+R3)",     "41 8B 06 25 00 90 00 00 3D 00 90 00 00 75 07 C7 04 8B 01 00 00 00 41 8B 46 04 25 00 90 00 00 3D 00 90 00 00 75 10 48 63 84 2E ?? ?? ?? ?? C7 44 83 44 01 00 00 00", 0 };
+#endif
+patch_site_s site_mouse   { "Mouse to camera stick",     "F3 0F 10 8B E8 00 00 00 F3 0F 59 0D ?? ?? ?? ?? 48 8B 8B C0 00 00 00 F3 0F 10 83 E4 00 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 5D CC F3 0F 5D C4 F3 0F 5F 0D ?? ?? ?? ?? F3 0F 5F 05 ?? ?? ?? ??", 0 };
+patch_site_s site_turn    { "Camera turn clamp",         "F3 0F 5D 35 ?? ?? ?? ?? F3 44 0F 5D 0D ?? ?? ?? ?? 48 8D 4B 60 F3 0F 5F F7 F3 44 0F 5F CF", 0 };
+// The camera turn's "lea rcx,[timer] | call frame time": the game multiplies the camera
+//   stick by this frame time factor (1.0 at 60 FPS, 0.5 at 120 FPS), so the mouse stub
+//   divides it back out to make mouse turning independent of the frame rate.
+patch_site_s site_frametime { "Camera frame time",       "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F2 E8", 0 };
+// The camera turn's calls to the game's Horizontal and Vertical camera sensitivity
+//   (settings 0-20 -> 0.1-3.0), which it multiplies the camera stick by. The mouse stub
+//     calls them to divide them back out: the mouse follows only its own sensitivity.
+patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 28 C8 48 8D 0D ?? ?? ?? ?? F3 44 0F 59 CE E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F0 E8", 0 };
+// The mouse's camera stick update drops the stick unless its length is at least 300
+//   (x^2 + y^2 >= 90000), and the game then reads the gamepad's. The mouse stub adds the
+//     camera's 200 deadzone to a moving axis, so movements under 100 more were lost: the
+//       jae over the drop becomes a jmp while the mouse camera is fixed.
+patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F3 0F 11 8B 74 01 00 00 73 0D C7 83 74 01 00 00 00 00 00 00 0F 57 C9", 15 };
+// Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
+//   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
+//     FPS menus scrolled twice as fast; the stubs add the game's time step instead (x 256).
+//  * Keyboard: mov ecx,[count] | mov eax,[delay] | inc ecx | mov [count],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_kbrepeat  { "Keyboard key repeat",     "8B 0D ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? FF C1 89 0D ?? ?? ?? ?? 3B C8 76 ?? 8B 15 ?? ?? ?? ?? 03 C2 3B C8 72 ?? 2B CA 89 0D ?? ?? ?? ?? 41 8B 40 04", 0 };
+//  * Gamepad:  mov ecx,[rbx+30h] | mov eax,[delay] | inc ecx | mov [rbx+30h],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?? ?? FF C1 89 4B 30 3B C8 76 17 44 8B 05 ?? ?? ?? ?? 41 03 C0 3B C8 72 09 41 2B C8 89 53 2C 89 4B 30", 0 };
+// The game's built-in debug menu opens from the main update when gamepad 1 holds Right Trigger
+//   (0x4000) and presses Back (0x200):  test [pressed],10000200h | je | test [held],4000h | je
+//     The keyboard never reaches those pad bits, so FAR's key skips both tests.
+patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 02 00 10 74 ?? F7 05 ?? ?? ?? ?? 00 40 00 00 74 ??", 0 };
+// The debug menu sets TOOL_MODE (DBG bit 7) while it is open: or [DBG flags],1000000h | mov ecx,1 |
+//   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
+patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
+const volatile uint32_t* tool_mode_flag = nullptr;
+// The pause button picks the full Pause Menu (map, items, save / load) or the Pause Screen with no
+//   options. Every reason for the Pause Screen (a script's PauseMask, as in conversations; the player
+//   jumping, falling or attacking; global event flags) ends at one `mov ecx,4` (4 = Pause Screen,
+//   0 = Pause Menu): call [rax+350h] | test eax,eax | je | xor ecx,ecx | jmp | mov ecx,4 | sub ecx,3
+patch_site_s site_pausemenu { "Pause menu decision",     "FF 90 50 03 00 00 85 C0 74 04 33 C9 EB 05 B9 04 00 00 00 83 E9 03 74 ?? C7 05 ?? ?? ?? ?? 00 00 00 00 83 F9 01 74 ?? C7 05 ?? ?? ?? ?? 02 00 00 00", 14 };
+// The debug menu's FLAG TOOLS screen reads a table of { name, description, group, bit, slot }:
+//   lookup by slot:  lea rax,[table+18h] | lea r9,[table+418h] | lea r15,[image] | cmp [rax],esi
+//   on open / reset: two loops over the table, 16 entries per pass (cmp edi / r10d,20h | jb)
+patch_site_s site_flagfind  { "Debug flag lookup",       "48 8D 05 ?? ?? ?? ?? 4C 8D 0D ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 39 30 74 0D FF C1 48 83 C0 20 49 3B C1 7C", 0 };
+patch_site_s site_flagsync  { "Debug flag display",      "48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 0F 1F 80 00 00 00 00 8B 48 E0 48 63 50 DC", 0 };
+patch_site_s site_flagclear { "Debug flag reset",        "4C 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 44 8B D3", 0 };
+patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
+patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
+patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
+patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
+// Reset Camera's input getters check the middle mouse button before the action's
+//   keyboard binding and the gamepad:  if (mouse active) { if (middle) return 1; }
+patch_site_s site_mmb1    { "Middle mouse (pressed)",    "48 83 EC 28 83 B9 24 07 00 00 00 74 0D 48 8B 81 C0 01 00 00 83 78 3C 00 75 37", 11 };
+patch_site_s site_mmb2    { "Middle mouse (held)",       "48 83 EC 28 83 B9 24 07 00 00 00 0F 57 C0 74 0D 48 8B 81 C0 01 00 00 0F 2F 40 48 72 37", 14 };
+// The player input update toggles auto-run while the middle mouse button is held:
+//   if (mouse.middle_held) autorun = ! autorun;   (starts only while moving)
+patch_site_s site_mmbrun  { "Middle mouse (auto-run)",   "48 8B 83 C0 01 00 00 44 0F 28 44 24 20 39 68 40 74 11 39 AB 78 06 00 00", 16 };
+// When the mouse locks (gameplay), the cursor's position is saved as fractions of the window
+//   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
+//   appears in the top-left corner; these two movss store them.
+patch_site_s site_cursor  { "Menu cursor position",      "F3 0F 5D 05 ?? ?? ?? ?? 89 45 B7 F3 0F 11 05 ?? ?? ?? ?? 0F 57 C0 F3 0F 2A 45 BB F3 0F 5E C3 F3 41 0F 59 D8 F3 0F 5F C2 F3 0F 2C C3 F3 0F 5D 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ??", 0 };
+// When the mouse locks (a menu closes), the cursor is moved to the window's center:
+//   GetWindowRect (screen coordinates) | center = right - w/2, bottom - h/2 | ClientToScreen | SetCursorPos
+//   The window's position is added twice, so the cursor lands outside the window (and is clamped
+//   to its bottom-right corner) for a frame.  Calling GetClientRect instead makes the center right.
+patch_site_s site_lockpos { "Cursor lock position",      "48 8D 54 24 20 48 8B C8 FF 15 ?? ?? ?? ?? 8B 44 24 2C 66 0F 6E C8 2B 44 24 24 0F 5B C9", 8 };
+patch_site_s site_input   { "Player input update",      "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
+
+// Mouse buttons in the game's own key bindings menu
+//
+//  * Key number -> key index table: xor r9d,r9d | lea rax,[table] | lea r11,[pressed] | lea r10,[table end]
+patch_site_s site_keytbl  { "Key code table",            "45 33 C9 48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 4C 8D 15 ?? ?? ?? ?? 0F 1F 84 00 00 00 00 00 48 63 10", 0 };
+//  * Per-frame input update (mouse, keyboard and gamepad state)
+patch_site_s site_keyupd  { "Input update",              "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 E8 ?? ?? ?? ?? 33 D2 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BD 01 00 00 00", 0 };
+//  * Message (MCD) event lookup by name hash
+patch_site_s site_msgfind { "Message lookup",            "44 8B 41 20 33 C0 4C 63 49 24 44 8B D2 45 85 C0 74 38", 0 };
+// A text object (rcx) takes its message file from [[obj+30h]+10h] in both of these:
+//   set text slot edx (0-7) to message r8d, and set the message resource (rdx), which looks up its ids again
+patch_site_s site_msgset  { "Message text set",          "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 63 DA 48 8B 49 30 48 85 C9 74 ?? 83 FB 07 77 ?? 48 8B 49 10", 0 };
+patch_site_s site_msgres  { "Message resource set",      "40 57 48 83 EC 20 48 8B F9 48 39 51 30 74 ?? 48 89 51 30 48 85 D2", 0 };
+
+// Pod program selection (Pod A, B, C), made to step the same way everywhere
+//
+//  * The Shortcuts wheel calls its two step handlers the wrong way round:
+//      Right selects the program to the left (A -> C -> B)
+patch_site_s site_wheel1  { "Shortcuts wheel step 1",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 18", 0 };
+patch_site_s site_wheel2  { "Shortcuts wheel step 2",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 16", 0 };
+//  * The in-game selector (bottom left): the gamepad's Right sets the "previous" input bit (0x400)
+//      and Left the "next" one (0x200); the keyboard (Alt+Left / Alt+Right) is right.  The two
+//      cmp [rax+1C4h] / cmp [rax+1E0h] pick which D-Pad button sets which bit.
+patch_site_s site_padstep { "Gamepad Pod step",          "48 8B 83 E8 03 00 00 39 B8 ?? 01 00 00 74 0D 48 8B 83 70 06 00 00 F6 40 10 06 75 25 39 BB 20 07 00 00 74 27 39 3D ?? ?? ?? ?? 75 1F BA 0B 00 00 00", 9 };
+//  * The selector's HUD slides the new program in from the left on "next": je -> jne picks the
+//      other slide animation (in from the right)
+patch_site_s site_podslide{ "Pod selector slide",        "48 8B B3 A0 00 00 00 48 83 C6 40 39 3D ?? ?? ?? ?? 48 8B CE 0F ?? ?? ?? ?? ?? E8", 0x15 };
+//  * The selector HUD's update; its slide-in-from-the-left animation (7) also lights the right
+//      arrow, and the other one (8) lights none, so the arrow is taken out of animation 7
+//  * The player's input bits (rebuilt every frame from the keyboard and gamepad); "next" (0x200) and
+//      "previous" (0x400) Pod program are only on Alt + the game's Left / Right keys, Alt is hard-wired
+patch_site_s site_podbits { "Player input bits",         "48 89 5C 24 08 57 48 83 EC 60 33 C0 0F 29 74 24 50 48 89 81 38 07 00 00 33 FF 48 89 81 40 07 00 00", 0 };
+//  * While the selector is shown, a key that is neither Alt nor bound to one of its actions hides it
+//      at once; the Pod program keys are made to count as its own keys
+patch_site_s site_podhide { "Pod selector hide check",   "48 89 5C 24 10 57 48 83 EC 20 BA 0D 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BA 0C 00 00 00", 0 };
+patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 48 8B EC 48 83 EC 70 0F 29 74 24 60 0F 29 7C 24 50 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 D8 48 8B D9 E8", 0 };
+
+//  * Render target setup (rcx = render target descriptor, rdx = renderer), not an input fix but
+//      found the same way; see RenderTargetSetup_Detour
+patch_site_s site_rtsetup { "Render target setup",       "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC A0 00 00 00 33 FF C7 45 3F 01 00 00 00 4C 8B D2 48 8B D9", 0 };
+
+// Loading screens (newer builds): the loading screen plays its animation to the end, however soon
+//   the load is done.  Its text types one character every few frames (most of it, at 120 FPS),
+//     and the rest is timed.  While a load runs, the stubs speed up all three:
+//  * Text typing: inc [rsi+4CCh] (frame count) | cmp eax,[rsi+4CCh] | jg | ... | inc [rsi+4D4h] (characters shown)
+patch_site_s site_loadtype  { "Loading text typing",     "FF 86 CC 04 00 00 3B 86 CC 04 00 00 7F ?? 44 89 B6 CC 04 00 00 44 39 B6 D8 04 00 00 75 ?? FF 86 D4 04 00 00", 0x1E };
+//  * After the last line: mov [rbx+9Ch],110.0 (a countdown in time steps: 1.8 s) | mov [rbx+90h],3
+patch_site_s site_loadwait  { "Loading screen countdown","C7 83 9C 00 00 00 00 00 DC 42 C7 83 90 00 00 00 03 00 00 00", 0 };
+//  * The UI's animations (the loading screen's intro and outro, 1.5 s each):
+//      movss xmm1,[UI frame time] | mov rcx,r8 | call layout update
+patch_site_s site_uitime    { "UI animation time",       "F3 0F 10 0D ?? ?? ?? ?? 49 8B C8 E8 ?? ?? ?? ?? 4C 8B 43 18 4D 85 C0", 0 };
+//  * Begin load: mov [not loading],edi (0) | lea rbp,[..] | mov [..],edi | mov esi,2
+patch_site_s site_loadflag  { "Loading flag",            "89 3D ?? ?? ?? ?? 48 8D 2D ?? ?? ?? ?? 89 3D ?? ?? ?? ?? BE 02 00 00 00", 0 };
+
+//////////////////////////////////////////////////////////////////////////////
+// Settings
+//////////////////////////////////////////////////////////////////////////////
+struct settings_s
+{
+  bool  no_double_tap_dodge = true;
+  bool  no_hold_taunt       = true;
+  bool  no_mouse_pod_fire   = true;
+  bool  no_mmb_camera_reset = true;
+  bool  no_mmb_autorun      = true;
+  bool  center_cursor       = true;
+  bool  fix_lock_cursor     = true;
+  bool  custom_cursor      = false;
+  std::wstring
+        cursor_file;        // .cur or .ani; relative to the game's Special K profile
+  bool  camera_fix          = true;
+  bool  mouse_bindable      = true;
+  bool  pod_order           = true;
+  float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
+  bool  menu_repeat         = false; // Off: menus above 60 FPS soft-lock an NPC's Achievement Store (no farewell)
+
+  SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  SK_Keybind suicide_key { "NieR_SelfDestructKey", L"X"          };
+#endif
+  SK_Keybind taunt_key   { "NieR_TauntKey",        L"Z"          };
+  SK_Keybind pod_next_key{ "NieR_PodNextKey",      L"4"          };
+  SK_Keybind pod_prev_key{ "NieR_PodPrevKey",      L"3"          };
+  SK_Keybind debug_menu_key{ "NieR_DebugMenuKey",  L"Ctrl+Shift+F10" };
+  SK_Keybind pause_menu_key{ "NieR_PauseMenuKey",  L"Ctrl+Shift+F9"  };
+
+  struct {
+    sk::ParameterBool*    no_double_tap_dodge = nullptr;
+    sk::ParameterBool*    no_hold_taunt       = nullptr;
+    sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
+    sk::ParameterBool*    no_mmb_camera_reset = nullptr;
+    sk::ParameterBool*    no_mmb_autorun      = nullptr;
+    sk::ParameterBool*    center_cursor       = nullptr;
+    sk::ParameterBool*    fix_lock_cursor     = nullptr;
+    sk::ParameterBool*    custom_cursor       = nullptr;
+    sk::ParameterStringW* cursor_file         = nullptr;
+    sk::ParameterBool*    camera_fix          = nullptr;
+    sk::ParameterBool*    mouse_bindable      = nullptr;
+    sk::ParameterBool*    pod_order           = nullptr;
+    sk::ParameterFloat*   mouse_sensitivity   = nullptr;
+    sk::ParameterBool*    menu_repeat         = nullptr;
+    sk::ParameterStringW* dodge_key           = nullptr;
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    sk::ParameterStringW* suicide_key         = nullptr;
+#endif
+    sk::ParameterStringW* taunt_key           = nullptr;
+    sk::ParameterStringW* pod_next_key        = nullptr;
+    sk::ParameterStringW* pod_prev_key        = nullptr;
+    sk::ParameterStringW* debug_menu_key      = nullptr;
+    sk::ParameterStringW* pause_menu_key      = nullptr;
+  } ini;
+} settings;
+
+cave_data_s* cave        = nullptr;
+bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScreens)
+bool         initialized = false;
+bool         sse41       = false;
+
+// Set by the worker thread once the signatures are scanned and the patches installed
+std::atomic <bool> ready = false;
+
+// Feature availability (all signatures for a feature were found and patched)
+#if 0 // Self-Destruct is the game's "B-Mode" key
+bool has_suicide = false;
+#endif
+
+bool has_dodge   = false,
+     has_camera  = false,
+     has_pod     = false,
+     has_taunt   = false,
+     has_threshold = false,
+     has_mmb     = false, // Middle mouse button Reset Camera
+     has_mmbrun  = false, // Middle mouse button auto-run
+     has_cursor  = false, // Center the cursor when menus show it
+     has_lockpos = false, // Center the cursor in the window when the mouse locks
+     has_input   = false,
+     has_mouse   = false, // Mouse 3/4/5 in the game's key bindings
+     has_podorder = false, // Pod program selection order
+     has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
+     has_podkeys  = false, // Next / Previous Pod program keys
+     has_rtsize   = false, // Render target size repair
+     has_repeat   = false, // Menu key repeat follows the time step
+     has_debugmenu = false, // Keyboard key for the game's debug menu
+     has_pausemenu = false, // Key that forces the full Pause Menu where the game shows the Pause Screen
+     has_fastscreens = false, // Faster loading screen animations
+     has_debugflags = false; // Hidden flags added to the debug menu's FLAG TOOLS
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//
+//   The game identifies keys by a "key number" (what its settings store), which
+//   a table turns into a "key index": a bit in its held / pressed / repeat key
+//   arrays.  Mouse buttons already have key indices (182 = left, 183 = right,
+//   184 = middle, set by the game every frame), but no key number points at
+//   them, so the bindings menu can never capture one.
+//
+//   Three key numbers that map to no key are given to Mouse 3, 4 and 5.  Mouse
+//   4 and 5 are dropped by the game's DirectInput code, so their key indices
+//   (unused by any key) are set here after each input update.  Their icon in
+//   menus is the game's middle mouse icon, and their names are added to the
+//   message file that holds the key names (CORE_PC_KEY_###).
+//////////////////////////////////////////////////////////////////////////////
+struct mouse_button_s
+{
+  uint32_t    number;    // Key number (a value the game's settings store)
+  uint32_t    index;     // Key index (bit in the key arrays)
+  int         vkey;      // Windows virtual key, if the game does not set it itself
+  const char* name;      // Shown in menus
+};
+
+constexpr mouse_button_s mouse_buttons [] = {
+  { 67, 184, 0,           "Mouse 3" },
+  { 70, 185, VK_XBUTTON1, "Mouse 4" },
+  { 71, 187, VK_XBUTTON2, "Mouse 5" },
+};
+
+constexpr uint32_t KeyIndex_None = 186; // The table's value for "no key"
+
+// Menu cursor position: the two stores of the saved position, and what they store into
+uint8_t* cursor_store [2]      = { };
+uint8_t  cursor_orig  [2][8]   = { };
+float*   cursor_frac  [2]      = { };
+
+// Cursor lock position: the call's displacement, to GetWindowRect (original) or GetClientRect (fixed)
+int32_t  lockpos_orig_disp     = 0;
+int32_t  lockpos_fixed_disp    = 0;
+
+// Pod program selection: the Shortcuts wheel's two step handlers, and the gamepad's two D-Pad sources
+uint8_t* wheel_target [2]      = { };
+uint8_t  padstep_orig [2]      = { };
+
+uint32_t* key_table      = nullptr; // Key number -> key index
+size_t    key_table_size = 0;
+uint32_t* keys_held      = nullptr; // Key arrays, 192 bits each
+uint32_t* keys_pressed   = nullptr;
+uint32_t* keys_repeat    = nullptr;
+
+
+//////////////////////////////////////////////////////////////////////////////
+// Helpers
+//////////////////////////////////////////////////////////////////////////////
+bool
+ParsePattern ( const char*            szPattern,
+               std::vector <uint8_t>& bytes,
+               std::vector <uint8_t>& mask )
+{
+  bytes.clear ();
+  mask.clear  ();
+
+  for (const char* p = szPattern; *p != '\0'; )
+  {
+    if (*p == ' ') { ++p; continue; }
+
+    if (p [0] == '?' && p [1] == '?')
+    {
+      bytes.push_back (0x00);
+      mask.push_back  (0x00);
+      p += 2;
+      continue;
+    }
+
+    char hex [3] = { p [0], p [1], '\0' };
+    char* end    = nullptr;
+
+    bytes.push_back (static_cast <uint8_t> (strtoul (hex, &end, 16)));
+    mask.push_back  (0xFF);
+
+    if (end != &hex [2])
+      return false;
+
+    p += 2;
+  }
+
+  return (! bytes.empty ());
+}
+
+// Scans only the executable sections of the game's exe, which is all these
+//   signatures can match. This runs during Special K's startup, before DXGI
+//   is hooked, so it has to be fast: the generic SK_ScanAligned walks every
+//   committed page in the process and took ~110 ms per signature, long enough
+//   for the game to create its swapchain before Special K's hooks were ready.
+uint8_t*
+ScanCode ( const std::vector <uint8_t>& bytes,
+           const std::vector <uint8_t>& mask,
+           uint8_t*                     after     = nullptr,
+           bool                         code_only = true )
+{
+  // Patterns are required to start with a fixed byte (checked by caller)
+  const uint8_t first = bytes [0];
+  const size_t  len   = bytes.size ();
+
+  auto* base =
+    reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+  auto* dos  =
+    reinterpret_cast <IMAGE_DOS_HEADER *> (base);
+  auto* nt   =
+    reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
+
+  IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION (nt);
+
+  for ( WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec )
+  {
+    if (code_only && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+      continue;
+
+    uint8_t* begin = base + sec->VirtualAddress;
+    uint8_t* end   = begin + sec->Misc.VirtualSize;
+
+    if (after != nullptr)
+    {
+      if (after >= end) continue;
+      if (after >  begin) begin = after;
+    }
+
+    if (static_cast <size_t> (end - begin) < len)
+      continue;
+
+    uint8_t* last = end - len;
+
+    for ( uint8_t* p = begin; p <= last; ++p )
+    {
+      p = static_cast <uint8_t *> (
+        memchr (p, first, static_cast <size_t> (last - p) + 1)
+      );
+
+      if (p == nullptr)
+        break;
+
+      size_t j = 1;
+
+      for ( ; j < len; ++j )
+      {
+        if (mask [j] != 0x00 && p [j] != bytes [j])
+          break;
+      }
+
+      if (j == len)
+        return p;
+    }
+  }
+
+  return nullptr;
+}
+
+bool
+FindSite (patch_site_s& site)
+{
+  std::vector <uint8_t> bytes, mask;
+
+  if (! ParsePattern (site.pattern, bytes, mask) || mask [0] == 0x00)
+    return false;
+
+  uint8_t* match = ScanCode (bytes, mask);
+
+  if (match == nullptr)
+  {
+    SK_LOGi0 (L"Signature not found: %hs", site.name);
+    return false;
+  }
+
+  // Must be unique
+  if (ScanCode (bytes, mask, match + 1) != nullptr)
+  {
+    SK_LOGi0 (L"Signature not unique: %hs", site.name);
+    return false;
+  }
+
+  site.addr = match + site.offset;
+
+  SK_LOGi0 (L"%-24hs @ %p", site.name, site.addr);
+
+  return true;
+}
+
+void
+WriteCode (void* dst, const void* src, size_t len)
+{
+  DWORD dwOld = 0;
+
+  if (VirtualProtect (dst, len, PAGE_EXECUTE_READWRITE, &dwOld))
+  {
+    memcpy           (dst, src, len);
+    VirtualProtect   (dst, len, dwOld, &dwOld);
+    FlushInstructionCache (GetCurrentProcess (), dst, len);
+  }
+}
+
+void
+WriteByte (uint8_t* dst, uint8_t value)
+{
+  if (dst != nullptr && *dst != value)
+    WriteCode (dst, &value, 1);
+}
+
+// jmp rel32 from 'site' to 'target', NOP-padding the remainder of 'len'
+void
+WriteJump (uint8_t* site, const void* target, size_t len = 5)
+{
+  uint8_t code [64] = { };
+
+  SK_ReleaseAssert (len >= 5 && len <= sizeof (code));
+
+  // The assert only logs: never write past the buffer
+  if (len < 5 || len > sizeof (code))
+    return;
+
+  const intptr_t rel =
+    reinterpret_cast <intptr_t> (target) -
+   (reinterpret_cast <intptr_t> (site) + 5);
+
+  SK_ReleaseAssert (rel >= INT32_MIN && rel <= INT32_MAX);
+
+  const auto rel32 =
+    static_cast <int32_t> (rel);
+
+  code [0] = 0xE9;
+  memcpy (&code [1], &rel32, 4);
+
+  for (size_t i = 5; i < len; ++i)
+    code [i] = 0x90;
+
+  WriteCode (site, code, len);
+}
+
+// Allocates RWX memory within +/- 2 GiB of 'near_addr' (for rel32 jumps)
+uint8_t*
+AllocNear (uintptr_t near_addr, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran   = si.dwAllocationGranularity;
+  const uintptr_t span   = 0x7FF00000ULL - (16ULL * 1024 * 1024);
+  const uintptr_t lowest = std::max ( reinterpret_cast <uintptr_t> (si.lpMinimumApplicationAddress),
+                                      near_addr > span ? near_addr - span : 0 );
+  const uintptr_t high   = std::min ( reinterpret_cast <uintptr_t> (si.lpMaximumApplicationAddress),
+                                      near_addr + span );
+
+  auto TryAt = [&](uintptr_t addr) -> uint8_t*
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (VirtualQuery (reinterpret_cast <void *> (addr), &mbi, sizeof (mbi)) == 0 || mbi.State != MEM_FREE)
+      return nullptr;
+
+    return
+      static_cast <uint8_t *> (
+        VirtualAlloc (reinterpret_cast <void *> (addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+      );
+  };
+
+  // Search downwards first (below the executable image), then upwards
+  for (uintptr_t addr = (near_addr & ~(gran - 1)) - gran; addr > lowest; addr -= gran)
+  {
+    if (auto* p = TryAt (addr))
+      return p;
+  }
+
+  for (uintptr_t addr = (near_addr & ~(gran - 1)) + gran; addr < high; addr += gran)
+  {
+    if (auto* p = TryAt (addr))
+      return p;
+  }
+
+  return nullptr;
+}
+
+uint8_t*
+DecodeRipTarget (uint8_t* instr, size_t disp_offset, size_t instr_len)
+{
+  int32_t disp = 0;
+  memcpy (&disp, instr + disp_offset, 4);
+
+  return instr + instr_len + disp;
+}
+
+// A unique, null-terminated string anywhere in the executable's image
+uint8_t*
+FindString (const char* str)
+{
+  const size_t len = strlen (str) + 1;
+
+  std::vector <uint8_t> bytes (str, str + len),
+                        mask  (len, 0xFF);
+
+  uint8_t* match = ScanCode (bytes, mask, nullptr, false);
+
+  if (match == nullptr || ScanCode (bytes, mask, match + 1, false) != nullptr)
+  {
+    SK_LOGi0 (L"String not found or not unique: %hs", str);
+    return nullptr;
+  }
+
+  return match;
+}
+
+// The game's key arrays: bit 'index', most significant bit first
+void
+SetKeyBit (uint32_t* keys, uint32_t index, bool set)
+{
+  const uint32_t mask = 0x80000000U >> (index & 31);
+
+  if (set) keys [index >> 5] |=  mask;
+  else     keys [index >> 5] &= ~mask;
+}
+
+// Allocates RW memory above 'base', within 4 GiB of it (for 32-bit offsets from 'base')
+uint8_t*
+AllocAbove (uintptr_t base, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran = si.dwAllocationGranularity;
+  const uintptr_t high = std::min ( reinterpret_cast <uintptr_t> (si.lpMaximumApplicationAddress),
+                                    base + 0xF0000000ULL );
+
+  for (uintptr_t addr = (base & ~(gran - 1)) + gran; addr + size < high; addr += gran)
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (VirtualQuery (reinterpret_cast <void *> (addr), &mbi, sizeof (mbi)) == 0)
+      break;
+
+    if (mbi.State != MEM_FREE)
+    {
+      // Skip the whole region
+      addr = ((reinterpret_cast <uintptr_t> (mbi.BaseAddress) + mbi.RegionSize + gran - 1) & ~(gran - 1)) - gran;
+      continue;
+    }
+
+    if (auto* p = VirtualAlloc (reinterpret_cast <void *> (addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+      return static_cast <uint8_t *> (p);
+  }
+
+  return nullptr;
+}
+
+// The game's message (MCD) event ids: CRC-32 of the lower-case name, top bit cleared
+uint32_t
+MessageEventId (const char* name)
+{
+  uint32_t crc = 0xFFFFFFFFU;
+
+  for (const char* c = name; *c != '\0'; ++c)
+  {
+    crc ^= static_cast <uint8_t> (tolower (static_cast <unsigned char> (*c)));
+
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1)));
+  }
+
+  return (~crc) & 0x7FFFFFFFU;
+}
+
+bool
+IsKeyHeld (const SK_Keybind& kb)
+{
+  if (kb.vKey == 0)
+    return false;
+
+  if ((SK_GetAsyncKeyState (kb.vKey) & 0x8000) == 0)
+    return false;
+
+  if (kb.ctrl  && (SK_GetAsyncKeyState (VK_CONTROL) & 0x8000) == 0) return false;
+  if (kb.shift && (SK_GetAsyncKeyState (VK_SHIFT)   & 0x8000) == 0) return false;
+  if (kb.alt   && (SK_GetAsyncKeyState (VK_MENU)    & 0x8000) == 0) return false;
+
+  return true;
+}
+
+bool
+CanReadKeys (void)
+{
+  return
+    SK_IsGameWindowActive () && (! SK_ImGui_WantKeyboardCapture ());
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Stub builders
+//////////////////////////////////////////////////////////////////////////////
+
+// The five jg of the tap-count check all go to the "dodge" path, which is past the last one
+bool
+DodgeJumpsAgree (const uint8_t* site)
+{
+  static constexpr size_t jg [] = { 5, 12, 19, 26, 36 }; // offsets of the five jg rel8
+
+  const uint8_t* dodge = site + jg [0] + 2 + static_cast <int8_t> (site [jg [0] + 1]);
+
+  for (size_t at : jg)
+  {
+    if (site [at] != 0x7F || site + at + 2 + static_cast <int8_t> (site [at + 1]) != dodge)
+      return false;
+  }
+
+  return dodge > site + 0x26;
+}
+
+// Dodge: replaces the 5x tap-count check with
+//   (dodge key held) || (! no_double_tap && original tap-count check)
+uint8_t*
+BuildDodgeStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub    = e.p;
+  uint8_t* dodge   = site + 7 + static_cast <int8_t> (site [6]); // existing "dodge" path (the jg's target:
+                                                                  //   +2Ch, +2Eh in NieRAutomataCompat.exe)
+  uint8_t* nododge = site + 0x26;                                 // existing "no dodge" path
+
+  e.cmp_byte0 (&cave->dodge_held);    e.jcc (cc_ne, dodge);
+  e.cmp_byte0 (&cave->no_double_tap); e.jcc (cc_ne, nododge);
+
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x14, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+14h],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x30, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+30h],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x4C, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+4Ch],1
+  e.bytes ({ 0x41, 0x83, 0x7A, 0x68, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+68h],1
+  e.bytes ({ 0x41, 0x83, 0xBA, 0x84, 0x00, 0x00, 0x00, 0x01 }); e.jcc (cc_g, dodge); // cmp [r10+84h],1
+  e.jmp   (nododge);
+
+  return stub;
+}
+
+#if 0 // Self-Destruct is the game's "B-Mode" key
+// Self-Destruct: original L3+R3 check, OR'd with the key (held, and pressed on its rising edge)
+uint8_t*
+BuildSuicideStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  // Held
+  e.bytes ({ 0x41, 0x8B, 0x06 });                     // mov eax,[r14]
+  e.bytes ({ 0x25, 0x00, 0x90, 0x00, 0x00 });         // and eax,9000h
+  e.bytes ({ 0x3D, 0x00, 0x90, 0x00, 0x00 });         // cmp eax,9000h
+  auto set_held  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->sd_held);
+  auto skip_held = e.jcc8 (cc_e);
+  e.bind8 (set_held);
+  e.bytes ({ 0xC7, 0x04, 0x8B, 0x01, 0x00, 0x00, 0x00 }); // mov [rbx+rcx*4],1
+  e.bind8 (skip_held);
+
+  // Pressed (key rising edge)
+  e.bytes ({ 0x0F, 0xB6, 0x05 }); e.rip (&cave->sd_held);  // movzx eax, byte [sd_held]
+  e.bytes ({ 0x0F, 0xB6, 0x15 }); e.rip (&cave->sd_prev);  // movzx edx, byte [sd_prev]
+  e.bytes ({ 0x88, 0x05 });       e.rip (&cave->sd_prev);  // mov [sd_prev], al
+  e.bytes ({ 0xF7, 0xD2 });                                 // not edx
+  e.bytes ({ 0x21, 0xD0 });                                 // and eax,edx
+  e.bytes ({ 0xA8, 0x01 });                                 // test al,1
+  auto set_pressed = e.jcc8 (cc_ne);
+  e.bytes ({ 0x41, 0x8B, 0x46, 0x04 });                   // mov eax,[r14+4]
+  e.bytes ({ 0x25, 0x00, 0x90, 0x00, 0x00 });             // and eax,9000h
+  e.bytes ({ 0x3D, 0x00, 0x90, 0x00, 0x00 });             // cmp eax,9000h
+  auto skip_pressed = e.jcc8 (cc_ne);
+  e.bind8 (set_pressed);
+  e.bytes ({ 0xC7, 0x44, 0x8B, 0x44, 0x01, 0x00, 0x00, 0x00 }); // mov [rbx+rcx*4+44h],1
+  e.bind8 (skip_pressed);
+
+  e.jmp (site + 0x36);
+
+  return stub;
+}
+#endif
+
+// Mouse -> camera stick: when fixed, (dx, dy) * scale + copysign (deadzone) for non-zero
+//   axes, with no +/-1000 clamp.  Otherwise, runs the original code.
+uint8_t*
+BuildMouseStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto orig = e.jcc32 (cc_e);
+
+  e.bytes ({ 0x8B, 0x83, 0xE4, 0x00, 0x00, 0x00 });              // mov eax,[rbx+E4h]
+  e.bytes ({ 0x0B, 0x83, 0xE8, 0x00, 0x00, 0x00 });              // or  eax,[rbx+E8h]
+  e.bytes ({ 0x0F, 0x95, 0x05 }); e.rip (&cave->mouse_moved);    // setne [mouse_moved]
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x15 }); e.rip (&cave->mouse_scale); // movss xmm2,[scale]
+
+  // The game turns the camera by stick * frame time, while mouse movement is already
+  //   per frame: divide the scale by the frame time factor (leaf function: rax, xmm0)
+  if (site_frametime.addr != nullptr)
+  {
+    e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (DecodeRipTarget (site_frametime.addr, 3, 7)); // lea rcx,[timer]
+    e.call  (DecodeRipTarget (site_frametime.addr + 7, 1, 5));    // call frame time -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_frame_time); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+  }
+
+  // The game multiplies the camera stick by its Horizontal and Vertical sensitivity:
+  //   divide each axis by it (leaf functions: eax, ecx, xmm0; xmm3 and xmm5 are free here).
+  //     The turn code calls the one for the stick's X (horizontal) second.
+  if (site_sens.addr != nullptr)
+  {
+    e.call  (DecodeRipTarget (site_sens.addr + 0x22, 1, 5));     // call horizontal -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0x0F, 0x28, 0xDA });                                // movaps xmm3,xmm2
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD8 });                          // divss  xmm3,xmm0
+    e.call  (DecodeRipTarget (site_sens.addr,        1, 5));     // call vertical -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+    e.bytes ({ 0x0F, 0x14, 0xDA });                                // unpcklps xmm3,xmm2
+    e.bytes ({ 0x0F, 0x28, 0xD3 });                                // movaps xmm2,xmm3
+  }
+
+  else
+    e.bytes ({ 0x0F, 0x14, 0xD2 });                              // unpcklps xmm2,xmm2
+
+  e.bytes ({ 0xF2, 0x0F, 0x10, 0x83, 0xE4, 0x00, 0x00, 0x00 });  // movsd  xmm0,[rbx+E4h]
+  e.bytes ({ 0x0F, 0x59, 0xC2 });                                // mulps  xmm0,xmm2
+  e.bytes ({ 0x48, 0x8B, 0x8B, 0xC0, 0x00, 0x00, 0x00 });        // mov    rcx,[rbx+C0h]
+  e.bytes ({ 0x0F, 0x28, 0xD0 });                                // movaps xmm2,xmm0
+  e.bytes ({ 0x0F, 0x54, 0x15 }); e.rip (&cave->sign_mask);      // andps  xmm2,[sign_mask]
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x2D }); e.rip (&cave->deadzone); // movss  xmm5,[deadzone]
+  e.bytes ({ 0x0F, 0x14, 0xED });                                // unpcklps xmm5,xmm5
+  e.bytes ({ 0x0F, 0x56, 0xD5 });                                // orps   xmm2,xmm5
+  e.bytes ({ 0x0F, 0x57, 0xDB });                                // xorps  xmm3,xmm3
+  e.bytes ({ 0x0F, 0xC2, 0xD8, 0x04 });                          // cmpneqps xmm3,xmm0
+  e.bytes ({ 0x0F, 0x54, 0xD3 });                                // andps  xmm2,xmm3
+  e.bytes ({ 0x0F, 0x58, 0xC2 });                                // addps  xmm0,xmm2
+  e.bytes ({ 0xF2, 0x0F, 0x11, 0x83, 0x0C, 0x01, 0x00, 0x00 });  // movsd  [rbx+10Ch],xmm0
+  e.jmp   (site + 0x57);
+
+  e.bind32 (orig);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x8B, 0xE8, 0x00, 0x00, 0x00 });  // movss xmm1,[rbx+E8h] (displaced)
+  e.jmp   (site + 0x08);
+
+  return stub;
+}
+
+// The UI frame time (seconds), found through site_uitime: unlike the world time step, it keeps
+//   running while a menu is open
+uint8_t* ui_frame_time = nullptr;
+
+// Menu key repeat (keyboard or gamepad): the counter goes up by the time step x 256 (256 per
+//   frame at 60 FPS) and is compared to the delay and interval x 256, or runs the game's own
+//     code (+1, unscaled) when off.  rax, rcx and xmm0 are free at both sites (the frame time
+//       getter is a leaf using them); the gamepad's held mask (edx) is kept.
+//  * The step is the UI frame time (seconds) x 60 when found: the world time step stays
+//      frozen while a menu is open (e.g. 0.336), so held keys repeated after 39, then every
+//        9 frames at any frame rate.  The world step is only the fallback.
+static float repeat_consts [4] = { 0.1f, 4.0f, 256.0f, 60.0f }; // step min, step max, scale, s -> step
+
+uint8_t*
+BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad, uint8_t* ui_time)
+{
+  uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
+  uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
+
+  // The constants live in the cave (rip-relative reach)
+  auto* consts = reinterpret_cast <float *> (e.p);
+  memcpy (consts, repeat_consts, sizeof (repeat_consts));
+  e.p += sizeof (repeat_consts);
+
+  uint8_t* stub = e.p;
+
+  uint8_t *count, *delay, *interval, *no_repeat, *repeat;
+
+  if (gamepad)
+  {
+    count     = nullptr; // [rbx+30h]
+    delay     = DecodeRipTarget (site + 0x03, 2, 6);
+    interval  = DecodeRipTarget (site + 0x12, 3, 7);
+    no_repeat = site + 0x29; // also where a repeat continues
+    repeat    = no_repeat;
+  }
+
+  else
+  {
+    count     = DecodeRipTarget (site + 0x00, 2, 6);
+    delay     = DecodeRipTarget (site + 0x06, 2, 6);
+    interval  = DecodeRipTarget (site + 0x18, 2, 6);
+    no_repeat = (site + 0x18) + static_cast <int8_t> (site [0x17]);
+    repeat    = site + 0x2C;
+  }
+
+  // eax = flag ? round (clamp (step) * 256) : 1
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                    // mov eax,1
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto have_inc = e.jcc8 (cc_e);
+  if (ui_time != nullptr)
+  {
+    e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (ui_time);        // movss xmm0,[UI frame time]
+    e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [3]);    // mulss xmm0,[60]
+  }
+  else
+  {
+    e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                // lea rcx,[timer]
+    e.call  (getter);                                             // call frame time -> xmm0
+  }
+  e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&consts [0]);      // maxss xmm0,[min]
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x05 }); e.rip (&consts [1]);      // minss xmm0,[max]
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [2]);      // mulss xmm0,[256]
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bind8 (have_inc);
+
+  // eax = count += eax
+  if (gamepad)
+  {
+    e.bytes ({ 0x03, 0x43, 0x30 });                               // add eax,[rbx+30h]
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+  }
+  else
+  {
+    e.bytes ({ 0x03, 0x05 }); e.rip (count);                      // add eax,[count]
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+  }
+
+  // ecx = delay (x 256)
+  e.bytes ({ 0x8B, 0x0D }); e.rip (delay);                        // mov ecx,[delay]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto delay_unscaled = e.jcc8 (cc_e);
+  e.bytes ({ 0xC1, 0xE1, 0x08 });                                 // shl ecx,8
+  e.bind8 (delay_unscaled);
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_be, no_repeat);
+
+  // interval (x 256): edx (keyboard) or r8d (gamepad, edx is its held mask)
+  if (gamepad) { e.bytes ({ 0x44, 0x8B, 0x05 }); e.rip (interval); } // mov r8d,[interval]
+  else         { e.bytes ({ 0x8B, 0x15 });       e.rip (interval); } // mov edx,[interval]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto interval_unscaled = e.jcc8 (cc_e);
+  if (gamepad)   e.bytes ({ 0x41, 0xC1, 0xE0, 0x08 });           // shl r8d,8
+  else           e.bytes ({ 0xC1, 0xE2, 0x08 });                 // shl edx,8
+  e.bind8 (interval_unscaled);
+  if (gamepad)   e.bytes ({ 0x41, 0x03, 0xC8 });                 // add ecx,r8d
+  else           e.bytes ({ 0x03, 0xCA });                       // add ecx,edx
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_b, no_repeat);
+
+  // Repeat: count -= interval
+  if (gamepad)
+  {
+    e.bytes ({ 0x41, 0x2B, 0xC0 });                               // sub eax,r8d
+    e.bytes ({ 0x89, 0x53, 0x2C });                               // mov [rbx+2Ch],edx (repeat = held)
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+    e.jmp   (repeat);
+  }
+  else
+  {
+    e.bytes ({ 0x2B, 0xC2 });                                     // sub eax,edx
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+    e.jmp   (repeat);
+  }
+
+  return stub;
+}
+
+// Debug menu opener: when FAR's key was pressed this frame, consumes it and goes straight to
+//   the open path (past both gamepad tests); otherwise runs the game's own tests.
+uint8_t*
+BuildDebugMenuStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub    = e.p;
+  uint8_t* pressed = DecodeRipTarget (site, 2, 10);
+  uint8_t* skip    = (site + 0x0C) + static_cast <int8_t> (site [0x0B]);
+
+  e.cmp_byte0 (&cave->debug_menu);
+  auto orig = e.jcc8 (cc_e);
+  e.clr_byte  (&cave->debug_menu);
+  e.jmp       (site + 0x18);                                     // open path
+
+  e.bind8 (orig);
+  e.bytes ({ 0xF7, 0x05 }); e.rip (pressed, 4);                  // test [pressed],10000200h
+  e.bytes ({ 0x00, 0x02, 0x00, 0x10 });
+  e.jcc   (cc_e, skip);
+  e.jmp   (site + 0x0C);                                         // held test
+
+  return stub;
+}
+
+// Pause decision: when FAR's key is armed, consumes it and picks the Pause Menu (ecx = 0)
+//   instead of the Pause Screen (ecx = 4)
+uint8_t*
+BuildPauseMenuStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->pause_menu);
+  auto orig = e.jcc8 (cc_e);
+  e.clr_byte  (&cave->pause_menu);
+  e.bytes     ({ 0x33, 0xC9 });                                  // xor ecx,ecx: Pause Menu
+  e.jmp       (site + 5);
+
+  e.bind8 (orig);
+  e.bytes ({ 0xB9, 0x04, 0x00, 0x00, 0x00 });                    // mov ecx,4: Pause Screen
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// Loading screens: each stub runs the game's own instruction, and while FAR's setting is on and
+//   a load runs ([not loading] == 0), its faster version instead.
+constexpr int   LoadTypeChars = 8;     // Characters typed per step, not 1
+constexpr float LoadWaitSteps = 20.0f; // Countdown after the last line, not 110 (0.33 s, not 1.8 s)
+constexpr float LoadUISpeed   = 4.0f;  // UI animation speed (intro and outro: 0.4 s, not 1.5 s)
+
+// cmp byte [fast_screens],0 | je orig | cmp dword [not loading],0 | jne orig; returns the two jumps
+std::pair <uint8_t *, uint8_t *>
+EmitLoadCheck (emitter_s& e, uint8_t* not_loading)
+{
+  e.cmp_byte0 (&cave->fast_screens);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x83, 0x3D }); e.rip (not_loading, 1); e.bytes ({ 0x00 }); // cmp dword [not loading],0
+  auto run = e.jcc8 (cc_ne);
+
+  return { off, run };
+}
+
+uint8_t*
+BuildLoadTypeStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* stub = e.p;
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0x83, 0x86, 0xD4, 0x04, 0x00, 0x00,                 // add dword [rsi+4D4h],8
+             static_cast <uint8_t> (LoadTypeChars) });
+  e.jmp   (site + 6);
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.bytes ({ 0xFF, 0x86, 0xD4, 0x04, 0x00, 0x00 });              // inc dword [rsi+4D4h]
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+uint8_t*
+BuildLoadWaitStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* stub = e.p;
+
+  uint32_t steps;
+  memcpy (&steps, &LoadWaitSteps, 4);
+
+  e.bytes ({ 0xC7, 0x83, 0x9C, 0x00, 0x00, 0x00 });              // mov dword [rbx+9Ch],110.0
+  e.bytes ({ site [6], site [7], site [8], site [9] });
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0xC7, 0x83, 0x9C, 0x00, 0x00, 0x00 });              // mov dword [rbx+9Ch],20.0
+  e.i32   (steps);
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.jmp   (site + 10);
+
+  return stub;
+}
+
+uint8_t*
+BuildUITimeStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* ui_time = DecodeRipTarget (site, 4, 8);
+
+  // The constant lives in the cave (rip-relative reach)
+  auto* speed = reinterpret_cast <float *> (e.p);
+       *speed = LoadUISpeed;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x0D }); e.rip (ui_time);          // movss xmm1,[UI frame time]
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x0D }); e.rip (speed);            // mulss xmm1,[speed]
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// Camera turn: skips the 800 stick clamp when fixed
+uint8_t*
+BuildTurnStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  uint8_t* clamp = DecodeRipTarget (site, 4, 8);
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto skip = e.jcc32 (cc_ne);
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x35 });       e.rip (clamp); // minss xmm6,[clamp]
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x5D, 0x0D }); e.rip (clamp); // minss xmm9,[clamp]
+  e.bind32 (skip);
+  e.jmp    (site + 0x11);
+
+  return stub;
+}
+
+// Camera smoothing: after the game's eye smoothing step, applies only this frame's
+//   mouse rotation to the eye, keeping the smoothed distance (no chord cutting).
+uint8_t*
+BuildCameraStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  uint8_t* vec_add = DecodeRipTarget (site, 1, 5);
+
+  e.call  (vec_add);                                                   // original call
+
+  e.bytes ({ 0x0F, 0x10, 0x8F, 0x40, 0x01, 0x00, 0x00 });              // movups xmm1,[rdi+140h]
+  e.bytes ({ 0x0F, 0x10, 0x97, 0x50, 0x01, 0x00, 0x00 });              // movups xmm2,[rdi+150h]
+  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (D)
+  e.bytes ({ 0x0F, 0x28, 0x15 }); e.rip (&cave->camera_prev);          // movaps xmm2,[prev]
+  e.bytes ({ 0x0F, 0x29, 0x0D }); e.rip (&cave->camera_prev);          // movaps [prev],xmm1
+  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (delta)
+
+  e.cmp_byte0 (&cave->camera_fix);
+  auto done0 = e.jcc32 (cc_e);
+  e.cmp_byte0 (&cave->mouse_moved);
+  e.clr_byte  (&cave->mouse_moved);                                    // (mov keeps flags)
+  auto done1 = e.jcc32 (cc_e);
+
+  e.bytes ({ 0x0F, 0x10, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups xmm0,[rdi+F0h]  (S)
+  e.bytes ({ 0x0F, 0x10, 0xA7, 0x00, 0x01, 0x00, 0x00 });              // movups xmm4,[rdi+100h] (T)
+  e.bytes ({ 0x0F, 0x28, 0xD0 });                                      // movaps xmm2,xmm0
+  e.bytes ({ 0x0F, 0x5C, 0xD4 });                                      // subps  xmm2,xmm4      (O)
+  e.bytes ({ 0x0F, 0x28, 0xDA });                                      // movaps xmm3,xmm2
+  e.bytes ({ 0x0F, 0x58, 0xD9 });                                      // addps  xmm3,xmm1      (O')
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xD2, 0x7F });                    // dpps   xmm2,xmm2,7Fh  |O|^2
+  e.bytes ({ 0x0F, 0x28, 0xEB });                                      // movaps xmm5,xmm3
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xED, 0x7F });                    // dpps   xmm5,xmm5,7Fh  |O'|^2
+  e.bytes ({ 0x0F, 0x5E, 0xD5 });                                      // divps  xmm2,xmm5
+  e.bytes ({ 0x0F, 0x51, 0xD2 });                                      // sqrtps xmm2,xmm2
+  e.bytes ({ 0x0F, 0x59, 0xDA });                                      // mulps  xmm3,xmm2
+  e.bytes ({ 0x0F, 0x58, 0xDC });                                      // addps  xmm3,xmm4
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x0C, 0xC3, 0x07 });                    // blendps xmm0,xmm3,7 (keep w)
+  e.bytes ({ 0x0F, 0x11, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups [rdi+F0h],xmm0
+
+  e.bind32 (done0);
+  e.bind32 (done1);
+  e.jmp    (site + 0x05);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Player input update hook (polls keys once per game frame, triggers Taunt)
+//////////////////////////////////////////////////////////////////////////////
+using PlayerInputUpdate_pfn = int64_t (__fastcall *)(void* input, void* ctx, float a, float b);
+      PlayerInputUpdate_pfn
+      PlayerInputUpdate_Original = nullptr;
+
+constexpr ptrdiff_t PlayerFromInput  = 0xCA0;
+constexpr ptrdiff_t PlayerState      = 0x670;
+constexpr ptrdiff_t PlayerCharacter  = 0x5B8;
+constexpr uint32_t  State_Taunt      = 0x14;
+constexpr size_t    VTable_SetState  = 0x90 / sizeof (void *);
+
+void
+UpdateKeyFlags (bool& taunt_held)
+{
+  const bool keys = CanReadKeys ();
+
+  cave->dodge_held = (keys && IsKeyHeld (settings.dodge_key))   ? 1 : 0;
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  cave->sd_held    = (keys && IsKeyHeld (settings.suicide_key)) ? 1 : 0;
+#endif
+  taunt_held       = (keys && IsKeyHeld (settings.taunt_key));
+}
+
+void
+TryTaunt (void* input)
+{
+  __try
+  {
+    auto* player =
+      static_cast <uint8_t *> (input) - PlayerFromInput;
+
+    const uint32_t character = *reinterpret_cast <uint32_t *> (player + PlayerCharacter);
+    const uint32_t state     = *reinterpret_cast <uint32_t *> (player + PlayerState);
+
+    // Only A2 has this taunt; only start it from idle or movement
+    if ((character - 0x10100) > 1 || state > 2)
+      return;
+
+    using SetState_pfn = int64_t (__fastcall *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
+
+    auto** vtable =
+      *reinterpret_cast <void ***> (player);
+
+    reinterpret_cast <SetState_pfn> (vtable [VTable_SetState])
+      (player, State_Taunt, 0, 0, 0);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
+int64_t
+__fastcall
+PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
+{
+  static bool taunt_prev = false;
+         bool taunt_held = false;
+
+  if (cave != nullptr)
+    UpdateKeyFlags (taunt_held);
+
+  const int64_t ret =
+    PlayerInputUpdate_Original (input, ctx, a, b);
+
+  if (taunt_held && (! taunt_prev) && input != nullptr)
+    TryTaunt (input);
+
+  taunt_prev = taunt_held;
+
+  return ret;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Next / Previous Pod program keys
+//
+//  The game steps the Pod program on bit 0x200 (next) / 0x400 (previous) of the player's
+//    "pressed" input word, which it rebuilds every frame.  On the keyboard it sets them only for
+//    Alt + its Left / Right keys, with Alt hard-wired.  These keys set them for one frame.
+//////////////////////////////////////////////////////////////////////////////
+using PlayerInputBits_pfn = void (__fastcall *)(void* input);
+      PlayerInputBits_pfn PlayerInputBits_Original = nullptr;
+
+constexpr ptrdiff_t Input_Pressed  = 0x73C; // The "pressed" input word
+constexpr ptrdiff_t Input_Keyboard = 0x720; // The keyboard drives this player
+constexpr uint32_t  Input_PodNext  = 0x200;
+constexpr uint32_t  Input_PodPrev  = 0x400;
+
+void
+PodKeys_Apply (uint8_t* input)
+{
+  static bool next_prev = false,
+              prev_prev = false;
+
+  __try
+  {
+    if (*reinterpret_cast <uint32_t *> (input + Input_Keyboard) == 0)
+      return;
+
+    const bool keys = CanReadKeys ();
+    const bool next = keys && IsKeyHeld (settings.pod_next_key);
+    const bool prev = keys && IsKeyHeld (settings.pod_prev_key);
+
+    auto& pressed =
+      *reinterpret_cast <uint32_t *> (input + Input_Pressed);
+
+    if (next && (! next_prev)) pressed |= Input_PodNext;
+    if (prev && (! prev_prev)) pressed |= Input_PodPrev;
+
+    next_prev = next;
+    prev_prev = prev;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
+// The selector's "other input: hide now" check
+using PodSelectorHide_pfn = int (__fastcall *)(void);
+      PodSelectorHide_pfn PodSelectorHide_Original = nullptr;
+
+int
+__fastcall
+PodSelectorHide_Detour (void)
+{
+  // Like Alt + Left / Right, the Pod program keys keep the selector on screen
+  if ( CanReadKeys () && ( IsKeyHeld (settings.pod_next_key) ||
+                           IsKeyHeld (settings.pod_prev_key) ) )
+    return 0;
+
+  return
+    PodSelectorHide_Original ();
+}
+
+// The game keeps a nominal size for each render target and rescales it in place, rounding down,
+//   when the resolution changes. A trip through a size that doesn't divide evenly (such as a
+//   Remote Desktop session) leaves the full-screen targets at 1920x1077 and their half / quarter
+//   size copies at 960x537 / 480x267 for good, while the depth buffer is always made at the real
+//   1920x1080. D3D11 refuses to bind a depth buffer whose size differs from the render targets',
+//   so the game draws without depth testing (yellow haze, far objects over near ones).
+//
+// The descriptor (rcx) holds, at negative offsets: the nominal width / height (-38h / -34h), a
+//   flag that the nominal size is relative to a reference size (-10h) and that reference width /
+//   height (-0Ch / -08h); the size used is nominal x current resolution / reference. A nominal
+//   size a few pixels short of the reference, or of half or a quarter of it, is put back.
+using RenderTargetSetup_pfn = uintptr_t (__fastcall *)(uint8_t* desc, void* renderer, void* a3, void* a4);
+      RenderTargetSetup_pfn RenderTargetSetup_Original = nullptr;
+
+uintptr_t
+__fastcall
+RenderTargetSetup_Detour (uint8_t* desc, void* renderer, void* a3, void* a4)
+{
+  auto* nominal  = reinterpret_cast <uint32_t *>       (desc - 0x38); // width, height
+  auto  relative = *reinterpret_cast <const uint32_t *> (desc - 0x10);
+  auto* ref      = reinterpret_cast <const uint32_t *> (desc - 0x0C); // width, height
+
+  constexpr uint32_t max_loss = 8; // Pixels lost to rounding that are put back
+
+  if (relative != 0 && ref [0] != 0 && ref [1] != 0)
+  {
+    for ( uint32_t shift = 0; shift <= 2; ++shift )
+    {
+      const uint32_t w = ref [0] >> shift,
+                     h = ref [1] >> shift;
+
+      // Only exact fractions of the reference size
+      if ((w << shift) != ref [0] || (h << shift) != ref [1])
+        break;
+
+      if ( nominal [0] <= w && w - nominal [0] <= max_loss &&
+           nominal [1] <= h && h - nominal [1] <= max_loss )
+      {
+        if (nominal [0] != w || nominal [1] != h)
+        {
+          SK_LOGi0 ( L"Render target size %ux%u (reference %ux%u) repaired to %ux%u",
+                       nominal [0], nominal [1], ref [0], ref [1], w, h );
+
+          nominal [0] = w;
+          nominal [1] = h;
+        }
+
+        break;
+      }
+    }
+  }
+
+  return
+    RenderTargetSetup_Original (desc, renderer, a3, a4);
+}
+
+void
+__fastcall
+PlayerInputBits_Detour (void* input)
+{
+  PlayerInputBits_Original (input);
+
+  if (input != nullptr)
+    PodKeys_Apply (static_cast <uint8_t *> (input));
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//////////////////////////////////////////////////////////////////////////////
+
+// call rel32 from 'site' to 'target', NOP-padding the remainder of 'len'
+void
+WriteCall (uint8_t* site, const void* target, size_t len)
+{
+  WriteJump (site, target, len);
+  WriteByte (site, 0xE8);
+}
+
+// Key icons: each place that builds a key's icon name does
+//   mov r9d,eax (the key number) | lea r8,["key_%03d"]   (10 bytes)
+// and calls this instead, which uses the middle mouse icon for the mouse buttons.
+uint8_t*
+BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
+{
+  auto* stub = e.p;
+
+  e.bytes ({ 0x44, 0x8B, 0xC8 });                    // mov r9d, eax
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (key_fmt);   // lea r8,  [key_fmt]
+  e.cmp_byte0 (&cave->mouse_bind);
+  auto* off = e.jcc8 (cc_e);
+
+  uint8_t* hit [std::size (mouse_buttons)] = { };
+
+  for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+  {
+    e.bytes ({ 0x3D }); e.i32 (mouse_buttons [i].number); // cmp eax, number
+    hit [i] = e.jcc8 (cc_e);
+  }
+
+  e.bind8 (off);
+  e.bytes ({ 0xC3 });                                // ret
+
+  for (auto* h : hit)
+    e.bind8 (h);
+
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (mouse_icon); // lea r8, [mouse_icon]
+  e.bytes ({ 0xC3 });                                // ret
+
+  return stub;
+}
+
+// Custom mouse cursor: replaces the game window's class cursor (the standard arrow), which
+//   Windows shows whenever the game shows the cursor.  Checked once per input update.
+struct {
+  HWND         hwnd           = nullptr; // Window the custom cursor is applied to
+  HCURSOR      original       = nullptr; // Its class cursor before that
+  HCURSOR      loaded         = nullptr;
+  std::wstring loaded_file;
+  std::wstring failed_file;              // Not retried every frame
+} custom_cursor_state;
+
+std::wstring
+CursorFilePath (const std::wstring& file)
+{
+  if (file.empty () || PathIsRelativeW (file.c_str ()) == FALSE)
+    return file;
+
+  std::wstring path = SK_GetConfigPath ();
+
+  if ((! path.empty ()) && path.back () != L'\\' && path.back () != L'/')
+    path += L'\\';
+
+  return path + file;
+}
+
+void
+UpdateCustomCursor (void)
+{
+  const bool want =
+    settings.custom_cursor && (! settings.cursor_file.empty ());
+
+  HWND hwnd = game_window.hWnd;
+
+  // Load (or reload) the cursor file
+  if (want && settings.cursor_file != custom_cursor_state.loaded_file && settings.cursor_file != custom_cursor_state.failed_file)
+  {
+    const std::wstring path =
+      CursorFilePath (settings.cursor_file);
+
+    if (HCURSOR loaded = LoadCursorFromFileW (path.c_str ()); loaded != nullptr)
+    {
+      if (custom_cursor_state.hwnd != nullptr)
+      {
+        SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (loaded));
+        SetCursor        (loaded);
+      }
+
+      if (custom_cursor_state.loaded != nullptr)
+        DestroyCursor (custom_cursor_state.loaded);
+
+      custom_cursor_state.loaded      = loaded;
+      custom_cursor_state.loaded_file = settings.cursor_file;
+      custom_cursor_state.failed_file.clear ();
+
+      SK_LOGi0 (L"Loaded the mouse cursor %ws", path.c_str ());
+    }
+
+    else
+    {
+      custom_cursor_state.failed_file = settings.cursor_file;
+
+      SK_LOGi0 (L"Could not load the mouse cursor %ws (error %u)", path.c_str (), GetLastError ());
+    }
+  }
+
+  const bool apply =
+    want && custom_cursor_state.loaded != nullptr && settings.cursor_file == custom_cursor_state.loaded_file && IsWindow (hwnd);
+
+  if (apply && custom_cursor_state.hwnd != hwnd)
+  {
+    // A new window: the previous one (if any) is gone or replaced
+    custom_cursor_state.original =
+      reinterpret_cast <HCURSOR> (SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.loaded)));
+    custom_cursor_state.hwnd = hwnd;
+
+    SetCursor (custom_cursor_state.loaded);
+  }
+
+  else if ((! apply) && custom_cursor_state.hwnd != nullptr)
+  {
+    if (IsWindow (custom_cursor_state.hwnd))
+    {
+      SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.original));
+      SetCursor        (custom_cursor_state.original);
+    }
+
+    custom_cursor_state.hwnd     = nullptr;
+    custom_cursor_state.original = nullptr;
+  }
+}
+
+// Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
+using InputUpdate_pfn = uint64_t (__fastcall *)(void*, void*, void*, void*);
+      InputUpdate_pfn
+      InputUpdate_Original = nullptr;
+
+uint64_t
+__fastcall
+InputUpdate_Detour (void* a, void* b, void* c, void* d)
+{
+  const uint64_t ret =
+    InputUpdate_Original (a, b, c, d);
+
+  UpdateCustomCursor ();
+
+  // One frame's worth of "debug menu key pressed", until the next input update
+  if (cave != nullptr && has_debugmenu)
+  {
+    static bool prev = false;
+
+    const bool held =
+      CanReadKeys () && IsKeyHeld (settings.debug_menu_key);
+
+    cave->debug_menu = (held && (! prev)) ? 1 : 0;
+    prev             =  held;
+  }
+
+  // The pause menu key arms the next pause for 5 seconds; the pause decision consumes it
+  if (cave != nullptr && has_pausemenu)
+  {
+    static bool  prev     = false;
+    static DWORD armed_at = 0;
+
+    const bool held =
+      CanReadKeys () && IsKeyHeld (settings.pause_menu_key);
+
+    if (held && (! prev))
+    {
+      armed_at         = SK_timeGetTime ();
+      cave->pause_menu = 1;
+    }
+
+    else if (cave->pause_menu != 0 && SK_timeGetTime () - armed_at > 5000)
+      cave->pause_menu = 0;
+
+    prev = held;
+  }
+
+  if (cave != nullptr && cave->mouse_bind)
+  {
+    static bool prev [std::size (mouse_buttons)] = { };
+
+    const bool mouse =
+      SK_IsGameWindowActive () && (! SK_ImGui_WantMouseCapture ());
+
+    for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+    {
+      const auto& button = mouse_buttons [i];
+
+      if (button.vkey == 0)
+        continue;
+
+      const bool held    = mouse && (SK_GetAsyncKeyState (button.vkey) & 0x8000) != 0;
+      const bool pressed = held  && (! prev [i]);
+
+      SetKeyBit (keys_held,    button.index, held);
+      SetKeyBit (keys_pressed, button.index, pressed);
+      SetKeyBit (keys_repeat,  button.index, pressed);
+
+      prev [i] = held;
+    }
+  }
+
+  return ret;
+}
+
+// Names: the key names are messages CORE_PC_KEY_### in a message (MCD) file, found by
+//   event id.  The mouse buttons' events are added to that file the first time one is
+//   looked up, in a copy of its message and event tables (the file is in the middle of
+//   a larger buffer, and all of its offsets are 32-bit, relative to its start).
+#pragma pack (push, 4)
+struct mcd_header_s    { uint32_t message_off, message_count, symbol_off, symbol_count,
+                                  glyph_off,   glyph_count,   font_off,   font_count,
+                                  event_off,   event_count; };
+struct mcd_message_s   { uint32_t paragraph_off, paragraph_count, sequence, event_id; };
+struct mcd_paragraph_s { uint32_t line_off, line_count, vpos, hpos, font; };
+struct mcd_line_s      { uint32_t letter_off, padding, letter_count, letter_count2; float below, horiz; };
+struct mcd_event_s     { uint32_t id, message; char name [32]; };
+struct mcd_symbol_s    { uint16_t font, character; uint32_t glyph; };
+#pragma pack (pop)
+
+constexpr uint16_t Letter_Space = 0x8001; // followed by the font
+constexpr uint16_t Letter_End   = 0x8000;
+
+using MessageLookup_pfn = int32_t (__fastcall *)(uint8_t* mcd, uint32_t event_id);
+      MessageLookup_pfn
+      MessageLookup_Original = nullptr;
+
+std::mutex              mcd_lock;
+std::vector <uint8_t *> mcd_seen;       // Files already checked for the key names (and extended)
+
+// The debug menu's message file is packed in an archive, with the game's own memory all around it:
+//   there is no room within reach of its 32-bit offsets. Text objects get a copy of it instead,
+//   with the debug flag texts added.
+struct mcd_copy_s
+{
+  uint8_t*              original = nullptr;
+  uint8_t*              copy     = nullptr;
+  std::vector <uint8_t> pristine;           // The original's bytes, to tell if it was replaced since
+};
+
+std::vector <mcd_copy_s> mcd_debug_copies;
+
+// A message to add: event id, event name, text (only characters the file has glyphs for)
+struct added_message_s
+{
+  uint32_t    id;
+  char        name [32];
+  std::string text;
+};
+
+// Adds messages to the file that holds 'template_name', in its template's style:
+//   copies of the message and event tables with the new entries, then the header
+//   is pointed at the copies.  Nothing changes if the file lacks the template;
+//   events the file already has keep its own text.
+void
+AddMessages_Impl (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& wanted)
+{
+  {
+    auto* hdr = reinterpret_cast <mcd_header_s *> (mcd);
+
+    if ( hdr->message_count == 0 || hdr->message_count > 65536 ||
+         hdr->event_count   == 0 || hdr->event_count   > 65536 ||
+         hdr->symbol_count  == 0 || hdr->symbol_count  > 65536 || wanted.empty () )
+      return;
+
+    auto* messages = reinterpret_cast <mcd_message_s *> (mcd + hdr->message_off);
+    auto* events   = reinterpret_cast <mcd_event_s   *> (mcd + hdr->event_off);
+    auto* symbols  = reinterpret_cast <mcd_symbol_s  *> (mcd + hdr->symbol_off);
+
+    const uint32_t template_id = MessageEventId (template_name);
+    const mcd_event_s* tmpl    = nullptr;
+
+    for (uint32_t i = 0; i < hdr->event_count; ++i)
+    {
+      if (events [i].id == template_id)
+        tmpl = &events [i];
+    }
+
+    if (tmpl == nullptr || tmpl->message >= hdr->message_count)
+      return;
+
+    // Only the messages the file does not have yet
+    std::vector <added_message_s> add;
+
+    for (const auto& msg : wanted)
+    {
+      bool present = false;
+
+      for (uint32_t i = 0; i < hdr->event_count && ! present; ++i)
+        present = (events [i].id == msg.id);
+
+      if (! present)
+        add.push_back (msg);
+    }
+
+    if (add.empty ())
+      return;
+
+    const auto& tmsg  = messages [tmpl->message];
+    const auto* tpara = reinterpret_cast <mcd_paragraph_s *> (mcd + tmsg.paragraph_off);
+    const auto* tline = reinterpret_cast <mcd_line_s      *> (mcd + tpara->line_off);
+    const auto* tlets = reinterpret_cast <uint16_t        *> (mcd + tline->letter_off);
+
+    if (tlets [0] >= hdr->symbol_count)
+      return;
+
+    const uint16_t font = symbols [tlets [0]].font;
+    const size_t   N    = add.size ();
+
+    // Letters: (symbol, kerning) pairs, spaces as (Letter_Space, font), then Letter_End
+    std::vector <std::vector <uint16_t>> letters (N);
+
+    for (size_t n = 0; n < N; ++n)
+    {
+      for (const char c : add [n].text)
+      {
+        if (c == ' ')
+        {
+          letters [n].push_back (Letter_Space);
+          letters [n].push_back (font);
+          continue;
+        }
+
+        uint32_t found = UINT32_MAX;
+
+        for (uint32_t s = 0; s < hdr->symbol_count; ++s)
+        {
+          if (symbols [s].character == static_cast <uint16_t> (static_cast <unsigned char> (c)))
+          {
+            found = s;
+
+            if (symbols [s].font == font)
+              break;
+          }
+        }
+
+        if (found != UINT32_MAX)
+        {
+          letters [n].push_back (static_cast <uint16_t> (found));
+          letters [n].push_back (0);
+        }
+      }
+
+      letters [n].push_back (Letter_End);
+    }
+
+    uint32_t sequence = 0;
+
+    for (uint32_t i = 0; i < hdr->message_count; ++i)
+      sequence = std::max (sequence, messages [i].sequence);
+
+    // Layout of the new block
+    auto Align = [](size_t x) { return (x + 15) & ~static_cast <size_t> (15); };
+
+    const size_t message_bytes   = Align ((hdr->message_count + N) * sizeof (mcd_message_s));
+    const size_t event_bytes     = Align ((hdr->event_count   + N) * sizeof (mcd_event_s));
+    const size_t paragraph_bytes = Align (N * sizeof (mcd_paragraph_s));
+    const size_t line_bytes      = Align (N * sizeof (mcd_line_s));
+          size_t letter_bytes    = 0;
+
+    for (auto& l : letters)
+      letter_bytes += Align (l.size () * sizeof (uint16_t));
+
+    const size_t total =
+      message_bytes + event_bytes + paragraph_bytes + line_bytes + letter_bytes;
+
+    uint8_t* block =
+      AllocAbove (reinterpret_cast <uintptr_t> (mcd), total);
+
+    if (block == nullptr)
+    {
+      SK_LOGi0 (L"Could not allocate memory for %zu messages like %hs", N, template_name);
+      return;
+    }
+
+    auto Offset = [&](const void* p) -> uint32_t
+    {
+      return static_cast <uint32_t> (static_cast <const uint8_t *> (p) - mcd);
+    };
+
+    auto* new_messages   = reinterpret_cast <mcd_message_s   *> (block);
+    auto* new_events     = reinterpret_cast <mcd_event_s     *> (block + message_bytes);
+    auto* new_paragraphs = reinterpret_cast <mcd_paragraph_s *> (block + message_bytes + event_bytes);
+    auto* new_lines      = reinterpret_cast <mcd_line_s      *> (block + message_bytes + event_bytes + paragraph_bytes);
+    auto* new_letters    =                                       block + message_bytes + event_bytes + paragraph_bytes + line_bytes;
+
+    memcpy (new_messages, messages, hdr->message_count * sizeof (mcd_message_s));
+
+    std::vector <mcd_event_s> added (N);
+
+    for (size_t n = 0; n < N; ++n)
+    {
+      memcpy (new_letters, letters [n].data (), letters [n].size () * sizeof (uint16_t));
+
+      new_lines [n]               = *tline;
+      new_lines [n].letter_off    = Offset (new_letters);
+      new_lines [n].letter_count  = static_cast <uint32_t> (letters [n].size ());
+      new_lines [n].letter_count2 = static_cast <uint32_t> (letters [n].size ());
+
+      new_paragraphs [n]            = *tpara;
+      new_paragraphs [n].line_off   = Offset (&new_lines [n]);
+      new_paragraphs [n].line_count = 1;
+
+      auto& msg = new_messages [hdr->message_count + n];
+
+      msg.paragraph_off   = Offset (&new_paragraphs [n]);
+      msg.paragraph_count = 1;
+      msg.sequence        = sequence + 1 + static_cast <uint32_t> (n);
+      msg.event_id        = add [n].id;
+
+      added [n]         = { };
+      added [n].id      = add [n].id;
+      added [n].message = hdr->message_count + static_cast <uint32_t> (n);
+
+      memcpy (added [n].name, add [n].name, sizeof (added [n].name));
+
+      new_letters += Align (letters [n].size () * sizeof (uint16_t));
+    }
+
+    // Events stay sorted by id, as in the file
+    std::vector <mcd_event_s> merged (events, events + hdr->event_count);
+    merged.insert (merged.end (), added.begin (), added.end ());
+
+    std::stable_sort (merged.begin (), merged.end (),
+      [](const mcd_event_s& x, const mcd_event_s& y) { return x.id < y.id; });
+
+    memcpy (new_events, merged.data (), merged.size () * sizeof (mcd_event_s));
+
+    // Offsets before counts: the new tables begin with copies of the old ones,
+    //   so any reader sees a consistent table at every step
+    hdr->message_off = Offset (new_messages);
+    hdr->event_off   = Offset (new_events);
+
+    MemoryBarrier ();
+
+    hdr->message_count += static_cast <uint32_t> (N);
+    hdr->event_count   += static_cast <uint32_t> (N);
+
+    SK_LOGi0 (L"Added %zu messages like %hs to the messages @ %p", N, template_name, mcd);
+  }
+}
+
+bool
+AddMessages_Guarded (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& add)
+{
+  __try
+  {
+    AddMessages_Impl (mcd, template_name, add);
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+void
+AddMessages (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& add)
+{
+  if (! AddMessages_Guarded (mcd, template_name, add))
+    SK_LOGi0 (L"Could not add messages like %hs to the messages @ %p", template_name, mcd);
+}
+
+std::vector <added_message_s> mouse_messages;       // Key names of Mouse 3/4/5
+std::vector <added_message_s> debug_flag_names;     // FLAG TOOLS: DBG_FLAG_0x##
+std::vector <added_message_s> debug_flag_helps;     // FLAG TOOLS: DBG_FLAG_HELP_0x##
+
+void
+AddMouseNames (uint8_t* mcd)
+{
+  std::scoped_lock lock (mcd_lock);
+
+  if (std::find (mcd_seen.begin (), mcd_seen.end (), mcd) != mcd_seen.end ())
+    return;
+
+  mcd_seen.push_back (mcd);
+
+  AddMessages (mcd, "CORE_PC_KEY_069", mouse_messages); // "Space" is the template
+}
+
+// Size of a message file if it is the debug menu's (has the template DBG_FLAG_0x80), else 0
+size_t
+DebugMessageFileSize_Impl (const uint8_t* mcd, uint32_t template_id)
+{
+  const auto* hdr = reinterpret_cast <const mcd_header_s *> (mcd);
+
+  if ( hdr->event_count   == 0 || hdr->event_count   > 65536 ||
+       hdr->message_count == 0 || hdr->message_count > 65536 ||
+       hdr->symbol_count  > 65536 || hdr->glyph_count > 65536 || hdr->font_count > 256 )
+    return 0;
+
+  const auto* events = reinterpret_cast <const mcd_event_s *> (mcd + hdr->event_off);
+
+  bool found = false;
+
+  for (uint32_t i = 0; i < hdr->event_count && ! found; ++i)
+    found = (events [i].id == template_id);
+
+  if (! found)
+    return 0;
+
+  size_t size = 0;
+
+  auto Extend = [&](size_t end) { size = std::max (size, end); };
+
+  Extend (hdr->message_off + hdr->message_count * sizeof (mcd_message_s));
+  Extend (hdr->event_off   + hdr->event_count   * sizeof (mcd_event_s));
+  Extend (hdr->symbol_off  + hdr->symbol_count  * sizeof (mcd_symbol_s));
+  Extend (hdr->glyph_off   + hdr->glyph_count   * 40);
+  Extend (hdr->font_off    + hdr->font_count    * 20);
+
+  const auto* messages = reinterpret_cast <const mcd_message_s *> (mcd + hdr->message_off);
+
+  for (uint32_t m = 0; m < hdr->message_count; ++m)
+  {
+    const auto& msg = messages [m];
+
+    if (msg.paragraph_count > 256)
+      return 0;
+
+    Extend (msg.paragraph_off + msg.paragraph_count * sizeof (mcd_paragraph_s));
+
+    for (uint32_t p = 0; p < msg.paragraph_count; ++p)
+    {
+      const auto* para = reinterpret_cast <const mcd_paragraph_s *> (mcd + msg.paragraph_off) + p;
+
+      if (para->line_count > 256)
+        return 0;
+
+      Extend (para->line_off + para->line_count * sizeof (mcd_line_s));
+
+      for (uint32_t l = 0; l < para->line_count; ++l)
+      {
+        const auto* line = reinterpret_cast <const mcd_line_s *> (mcd + para->line_off) + l;
+
+        if (line->letter_count > 4096)
+          return 0;
+
+        Extend (line->letter_off + line->letter_count * sizeof (uint16_t));
+      }
+    }
+  }
+
+  return (size <= 16 * 1024 * 1024) ? size : 0;
+}
+
+size_t
+DebugMessageFileSize (const uint8_t* mcd, uint32_t template_id)
+{
+  __try
+  {
+    return DebugMessageFileSize_Impl (mcd, template_id);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return 0;
+  }
+}
+
+bool
+ReadPointer (const uint8_t* addr, uint8_t** out)
+{
+  __try
+  {
+    *out = *reinterpret_cast <uint8_t * const *> (addr);
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// The copy with the debug flag texts for a message file, or nullptr if it is not the debug menu's
+uint8_t*
+DebugFlagFileCopy (uint8_t* mcd)
+{
+  static const uint32_t template_id =
+    MessageEventId ("DBG_FLAG_0x80"); // DBDISP_OBJ_NO_DISP; its help line is the other template
+
+  std::scoped_lock lock (mcd_lock);
+
+  for (auto it = mcd_debug_copies.begin (); it != mcd_debug_copies.end (); ++it)
+  {
+    if (it->copy == mcd)
+      return mcd;
+
+    if (it->original == mcd)
+    {
+      if (DebugMessageFileSize (mcd, template_id) == it->pristine.size () &&
+          memcmp (mcd, it->pristine.data (), it->pristine.size ()) == 0)
+        return it->copy;
+
+      // A different file was loaded there since; the old copy may still be in use
+      it->original = nullptr;
+    }
+  }
+
+  const size_t size =
+    DebugMessageFileSize (mcd, template_id);
+
+  if (size == 0)
+    return nullptr;
+
+  auto* copy = static_cast <uint8_t *> (
+    VirtualAlloc (nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+  if (copy == nullptr)
+    return nullptr;
+
+  mcd_copy_s entry;
+
+  entry.original = mcd;
+  entry.copy     = copy;
+  entry.pristine.assign (mcd, mcd + size);
+
+  memcpy (copy, mcd, size);
+
+  AddMessages (copy, "DBG_FLAG_0x80",      debug_flag_names);
+  AddMessages (copy, "DBG_FLAG_HELP_0x80", debug_flag_helps);
+
+  mcd_debug_copies.push_back (std::move (entry));
+
+  SK_LOGi0 (L"Debug menu messages @ %p (%zu bytes) copied to %p with the flag texts", mcd, size, copy);
+
+  return copy;
+}
+
+// Points a message resource at the copy of the debug menu's file
+void
+UseDebugFlagFile (uint8_t* resource)
+{
+  uint8_t* mcd = nullptr;
+
+  if (resource == nullptr || ! ReadPointer (resource + 0x10, &mcd) || mcd == nullptr)
+    return;
+
+  uint8_t* copy =
+    DebugFlagFileCopy (mcd);
+
+  if (copy != nullptr && copy != mcd)
+    *reinterpret_cast <uint8_t **> (resource + 0x10) = copy;
+}
+
+using MessageTextSet_pfn = uint32_t  (__fastcall *)(uint8_t* text, int32_t slot, uint32_t event_id);
+using MessageResSet_pfn  = uintptr_t (__fastcall *)(uint8_t* text, uint8_t* resource);
+
+MessageTextSet_pfn MessageTextSet_Original = nullptr;
+MessageResSet_pfn  MessageResSet_Original  = nullptr;
+
+uint32_t
+__fastcall
+MessageTextSet_Detour (uint8_t* text, int32_t slot, uint32_t event_id)
+{
+  uint8_t* resource = nullptr;
+
+  if (text != nullptr && ReadPointer (text + 0x30, &resource))
+    UseDebugFlagFile (resource);
+
+  return
+    MessageTextSet_Original (text, slot, event_id);
+}
+
+uintptr_t
+__fastcall
+MessageResSet_Detour (uint8_t* text, uint8_t* resource)
+{
+  UseDebugFlagFile (resource);
+
+  return
+    MessageResSet_Original (text, resource);
+}
+
+bool
+IsAddedMessage (const std::vector <added_message_s>& list, uint32_t event_id)
+{
+  for (const auto& msg : list)
+    if (msg.id == event_id)
+      return true;
+
+  return false;
+}
+
+int32_t
+__fastcall
+MessageLookup_Detour (uint8_t* mcd, uint32_t event_id)
+{
+  if (mcd != nullptr)
+  {
+    const uint32_t id = event_id & 0x7FFFFFFFU;
+
+    if (cave != nullptr && cave->mouse_bind && IsAddedMessage (mouse_messages, id))
+      AddMouseNames (mcd);
+  }
+
+  return
+    MessageLookup_Original (mcd, event_id);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Pod selector HUD: the arrow in its slide animation
+//
+//  HUD + 0xA0 -> widget;  widget + 0x40 = animation player;  player + 0x08 -> animation set
+//  set + 0x80 = 1 when loaded;  set + 0xC8 -> animations, set + 0xD8 = their count
+//  animation (0x58 bytes):  + 0x08 id,  + 0x20 parts it moves (0xFF-terminated),  + 0x50 part count
+//
+//  Animation 7 moves the icon (slides in from the left) and the right arrow's highlight;
+//    animation 8 moves only the icon (slides in from the right).  Animation 7 keeps only the parts
+//    that animation 8 also moves.
+//////////////////////////////////////////////////////////////////////////////
+using PodHudUpdate_pfn = void* (__fastcall *)(void* hud);
+      PodHudUpdate_pfn PodHudUpdate_Original = nullptr;
+
+constexpr size_t PodAnim_Size     = 0x58;
+constexpr size_t PodAnim_MaxParts = 0x30;
+
+struct {
+  uint8_t* set                          = nullptr; // The animation set changed below
+  uint8_t* anim                         = nullptr; // Its animation 7
+  uint8_t  parts [PodAnim_MaxParts]     = { };     // and that animation's original parts
+  uint8_t  count                        = 0;
+  bool     patched                      = false;
+} pod_arrow;
+
+void
+PodArrow_Update (uint8_t* hud)
+{
+  auto* widget = *reinterpret_cast <uint8_t **> (hud + 0xA0);
+
+  if (widget == nullptr)
+    return;
+
+  auto* set = *reinterpret_cast <uint8_t **> (widget + 0x40 + 0x08);
+
+  if (set == nullptr || *reinterpret_cast <uint32_t *> (set + 0x80) != 1)
+    return;
+
+  auto*  anims = *reinterpret_cast <uint8_t **> (set + 0xC8);
+  size_t count = *reinterpret_cast <size_t   *> (set + 0xD8);
+
+  if (anims == nullptr || count > 64)
+    return;
+
+  uint8_t *slide_left  = nullptr,
+          *slide_right = nullptr;
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    uint8_t* anim = anims + i * PodAnim_Size;
+
+    if (anim [0x08] == 7) slide_left  = anim;
+    if (anim [0x08] == 8) slide_right = anim;
+  }
+
+  if ( slide_left            == nullptr || slide_right           == nullptr ||
+       slide_left  [0x50] > PodAnim_MaxParts || slide_right [0x50] > PodAnim_MaxParts )
+    return;
+
+  const bool want = settings.pod_order;
+
+  // A new animation set (the HUD was loaded again): nothing of ours in it
+  if (set != pod_arrow.set || slide_left != pod_arrow.anim)
+  {
+    pod_arrow.set     = set;
+    pod_arrow.anim    = slide_left;
+    pod_arrow.count   = slide_left [0x50];
+    pod_arrow.patched = false;
+
+    memcpy (pod_arrow.parts, slide_left + 0x20, PodAnim_MaxParts);
+  }
+
+  if (want == pod_arrow.patched)
+    return;
+
+  if (want)
+  {
+    uint8_t parts [PodAnim_MaxParts];
+    uint8_t kept = 0;
+
+    memset (parts, 0xFF, sizeof (parts));
+
+    for (uint8_t i = 0; i < pod_arrow.count; ++i)
+    {
+      const uint8_t part = pod_arrow.parts [i];
+
+      if (memchr (slide_right + 0x20, part, slide_right [0x50]) != nullptr)
+        parts [kept++] = part;
+    }
+
+    memcpy (slide_left + 0x20, parts, PodAnim_MaxParts);
+            slide_left  [0x50] = kept;
+  }
+
+  else
+  {
+    memcpy (slide_left + 0x20, pod_arrow.parts, PodAnim_MaxParts);
+            slide_left  [0x50] = pod_arrow.count;
+  }
+
+  pod_arrow.patched = want;
+}
+
+void
+PodArrow_UpdateSafe (void* hud)
+{
+  __try {
+    PodArrow_Update (static_cast <uint8_t *> (hud));
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+void*
+__fastcall
+PodHudUpdate_Detour (void* hud)
+{
+  if (hud != nullptr)
+    PodArrow_UpdateSafe (hud);
+
+  return
+    PodHudUpdate_Original (hud);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse sensitivity is on the scale of Source engine games: 1.0 turns the camera 0.022
+//   degrees per mouse count, at the game's usual 50 degree field of view (it turns slower
+//     when zoomed in). The camera stick turns 2.5 degrees per 60 Hz frame per 800 of it.
+constexpr float DegreesPerCount        = 0.022f;
+constexpr float MouseScalePerUnit      = DegreesPerCount * 800.0f / 2.5f; // 7.04
+
+// Without the game's sensitivity divided out, its default Horizontal one (8: 0.82) stays in
+constexpr float GameDefaultSensitivity = 0.82f;
+
+// The scale before this one: 1.0 was 100 per count with the game's default, 0.256 degrees
+constexpr float OldSensitivityToNew    = 100.0f * GameDefaultSensitivity / MouseScalePerUnit;
+
+void
+ApplySettings (void)
+{
+  if (! initialized)
+    return;
+
+  if (cave != nullptr)
+  {
+    cave->no_double_tap = settings.no_double_tap_dodge     ? 1 : 0;
+    cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
+    cave->menu_repeat   = (settings.menu_repeat && has_repeat) ? 1 : 0;
+    cave->fast_screens  = (fast_screens && has_fastscreens) ? 1 : 0;
+    cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
+                                 / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
+  }
+
+  if (has_pod)
+  {
+    WriteByte (site_pod1.addr, settings.no_mouse_pod_fire ? 0xEB : 0x74);
+    WriteByte (site_pod2.addr, settings.no_mouse_pod_fire ? 0xEB : 0x74);
+  }
+
+  if (has_taunt)
+    WriteByte (site_taunt.addr, settings.no_hold_taunt ? 0xEB : 0x77);
+
+  if (has_threshold)
+    WriteByte (site_threshold.addr, (settings.camera_fix && has_camera) ? 0xEB : 0x73);
+
+  if (has_mmb)
+  {
+    WriteByte (site_mmb1.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+    WriteByte (site_mmb2.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+  }
+
+  if (has_mmbrun)
+    WriteByte (site_mmbrun.addr, settings.no_mmb_autorun ? 0xEB : 0x74);
+
+  if (has_cursor)
+  {
+    static constexpr uint8_t nop8 [8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const uint8_t* code = settings.center_cursor ? nop8 : cursor_orig [i];
+
+      if (memcmp (cursor_store [i], code, 8) != 0)
+        WriteCode (cursor_store [i], code, 8);
+
+      // Restored to the middle of the window (the game recomputes these once the stores run again)
+      if (settings.center_cursor)
+        *cursor_frac [i] = 0.5f;
+    }
+  }
+
+  if (has_lockpos)
+  {
+    const int32_t disp =
+      settings.fix_lock_cursor ? lockpos_fixed_disp : lockpos_orig_disp;
+
+    if (memcmp (site_lockpos.addr + 2, &disp, sizeof (disp)) != 0)
+      WriteCode (site_lockpos.addr + 2, &disp, sizeof (disp));
+  }
+
+  if (has_podorder)
+  {
+    const bool swap = settings.pod_order;
+
+    // The wheel's two calls trade handlers
+    patch_site_s* wheel [2] = { &site_wheel1, &site_wheel2 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const int32_t rel =
+        static_cast <int32_t> (wheel_target [swap ? 1 - i : i] - (wheel [i]->addr + 5));
+
+      if (memcmp (wheel [i]->addr + 1, &rel, sizeof (rel)) != 0)
+        WriteCode (wheel [i]->addr + 1, &rel, sizeof (rel));
+    }
+
+    // The D-Pad's Left and Right trade input bits
+    WriteByte (site_padstep.addr,        swap ? padstep_orig [1] : padstep_orig [0]);
+    WriteByte (site_padstep.addr + 0x53, swap ? padstep_orig [0] : padstep_orig [1]);
+
+    // je -> jne: the other slide animation
+    WriteByte (site_podslide.addr, swap ? 0x85 : 0x84);
+  }
+
+  if (has_mouse)
+  {
+    const bool enable = settings.mouse_bindable;
+
+    cave->mouse_bind = enable ? 1 : 0;
+
+    for (const auto& button : mouse_buttons)
+    {
+      const uint32_t index = enable ? button.index : KeyIndex_None;
+
+      if (key_table [button.number] != index)
+        WriteCode (&key_table [button.number], &index, sizeof (index));
+
+      // Nothing sets the extra buttons' bits any more
+      if ((! enable) && button.vkey != 0)
+      {
+        SetKeyBit (keys_held,    button.index, false);
+        SetKeyBit (keys_pressed, button.index, false);
+        SetKeyBit (keys_repeat,  button.index, false);
+      }
+    }
+  }
+}
+
+void
+LoadSettings (void)
+{
+  auto Bool = [](const wchar_t* key, const wchar_t* desc, bool& value) -> sk::ParameterBool*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (desc));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! p->load (value))
+          p->store (value);
+
+    return p;
+  };
+
+  auto Float = [](const wchar_t* key, const wchar_t* desc, float& value) -> sk::ParameterFloat*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterFloat *> (far_factory->create_parameter <float> (desc));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! p->load (value))
+          p->store (value);
+
+    return p;
+  };
+
+  auto Key = [](const wchar_t* key, SK_Keybind& binding) -> sk::ParameterStringW*
+  {
+    auto* p =
+      dynamic_cast <sk::ParameterStringW *> (far_factory->create_parameter <std::wstring> (L"Keybind"));
+
+    p->register_to_ini (far_prefs, NIER_INPUT_SECTION, key);
+
+    if (! static_cast <sk::iParameter *> (p)->load ())
+    {
+      binding.parse ();
+      p->store (binding.human_readable);
+    }
+
+    binding.human_readable = p->get_value ();
+    binding.parse ();
+
+    return p;
+  };
+
+  settings.ini.no_double_tap_dodge = Bool  (L"DisableDoubleTapDodge",   L"Disable Double-Tap Dodge",   settings.no_double_tap_dodge);
+  settings.ini.no_hold_taunt       = Bool  (L"DisableHoldTaunt",        L"Disable Hold-to-Taunt",      settings.no_hold_taunt);
+  settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
+  settings.ini.no_mmb_camera_reset = Bool  (L"DisableMiddleMouseCameraReset", L"Disable Middle Mouse Reset Camera", settings.no_mmb_camera_reset);
+  settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
+  settings.ini.center_cursor       = Bool  (L"CenterMenuCursor",              L"Center the Cursor in Menus",        settings.center_cursor);
+  settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
+  settings.ini.custom_cursor       = Bool  (L"CustomCursor",                 L"Use a Custom Mouse Cursor",         settings.custom_cursor);
+
+  settings.ini.cursor_file =
+    dynamic_cast <sk::ParameterStringW *> (far_factory->create_parameter <std::wstring> (L"Custom Mouse Cursor File"));
+
+  settings.ini.cursor_file->register_to_ini (far_prefs, NIER_INPUT_SECTION, L"CustomCursorFile");
+
+  if (! static_cast <sk::iParameter *> (settings.ini.cursor_file)->load ())
+    settings.ini.cursor_file->store (settings.cursor_file);
+
+  settings.cursor_file = settings.ini.cursor_file->get_value ();
+  settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
+  // MouseSensitivity was on the old scale: carry it over once
+  if (far_prefs->contains_section (NIER_INPUT_SECTION))
+  {
+    auto& sec =
+      far_prefs->get_section (NIER_INPUT_SECTION);
+
+    if (sec.contains_key (L"MouseSensitivity"))
+    {
+      if (! sec.contains_key (L"MouseCameraSensitivity"))
+      {
+        const float old_value =
+          static_cast <float> (_wtof (sec.get_cvalue (L"MouseSensitivity").c_str ()));
+
+        if (old_value > 0.0f)
+          settings.mouse_sensitivity =
+            std::clamp (std::roundf (old_value * OldSensitivityToNew * 100.0f) / 100.0f, 0.1f, 100.0f);
+      }
+
+      sec.remove_key (L"MouseSensitivity");
+    }
+  }
+
+  settings.ini.mouse_sensitivity   = Float (L"MouseCameraSensitivity",  L"Mouse Camera Sensitivity (Source Scale)", settings.mouse_sensitivity);
+  settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
+  settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
+  settings.ini.menu_repeat         = Bool  (L"TimeBasedMenuRepeat",     L"Menu Key Repeat Independent of Frame Rate", settings.menu_repeat);
+  settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
+#endif
+  settings.ini.taunt_key           = Key   (L"TauntKey",                settings.taunt_key);
+  settings.ini.pod_next_key        = Key   (L"NextPodProgramKey",       settings.pod_next_key);
+  settings.ini.pod_prev_key        = Key   (L"PreviousPodProgramKey",   settings.pod_prev_key);
+  settings.ini.debug_menu_key      = Key   (L"DebugMenuKey",            settings.debug_menu_key);
+  settings.ini.pause_menu_key      = Key   (L"PauseMenuKey",            settings.pause_menu_key);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Hidden flags in the debug menu's FLAG TOOLS
+//
+//   FLAG TOOLS lists 32 debug flags, but the game still tests more than that.
+//   Their names come from a pre-release debug build, which lists every flag.
+//   The table is copied with them added, and the menu code is pointed at the
+//   copy.  The menu walks the table 16 entries per pass: the copy has 48, the
+//   last one a duplicate (the lookup by slot always finds the first).
+//
+//   Left out: TOOL_MODE and DBSTP_SCENE, which the debug menu sets itself
+//   while it is open.
+//
+struct debug_flag_s
+{
+  const char* name;
+  const char* desc;
+  int32_t     group; // Index into the game's flag groups: 0 DBG, 1 DBSTP, 2 DBDISP, 3 DBGRAPHIC
+  int32_t     bit;   // Most significant bit of the first word first
+  int32_t     slot;  // Cell on the FLAG TOOLS screen (row * 16 + column)
+  int32_t     pad;
+};
+
+static_assert (sizeof (debug_flag_s) == 32);
+
+constexpr size_t DebugFlagsRetail = 32,
+                 DebugFlagsTotal  = 48;
+
+const debug_flag_s debug_flags_extra [] = {
+  { "CAMERA_MODE",               "DEBUG CAMERA",               0,   0, 0x00, 0 },
+  { "DBG_PLAYER_INVINCIBLE",     "PLAYER IGNORES DAMAGE",      0,  49, 0x31, 0 },
+  { "DBG_PL_SLOW_MUGEN",         "UNLIMITED SLOW MOTION",      0,  50, 0x32, 0 },
+  { "DBG_PL_GAUGE_MUGEN",        "UNLIMITED GAUGE",            0,  51, 0x33, 0 },
+  { "DBG_CAM_MODE_028",          "028 DEBUG CAMERA",           0,  99, 0x63, 0 },
+  { "DBG_YASUI_HACK_AUTO_SHOOT", "HACKING GAME: AUTO FIRE",    0, 110, 0x6E, 0 },
+  { "DBDISP_UI_NO_DISP",         "DO NOT DRAW UI",        2,   6, 0x86, 0 },
+  { "DBSTP_OBJ",                 "STOP ALL MODELS",            1,   0, 0xB0, 0 },
+  { "DBSTP_PL",                  "STOP PLAYER",            1,   1, 0xB1, 0 },
+  { "DBSTP_EM",                  "STOP ENEMIES",               1,   2, 0xB2, 0 },
+  { "DBSTP_ETC",                 "STOP OTHER MODELS",          1,   3, 0xB3, 0 },
+  { "DBSTP_ESP",                 "STOP EFFECTS",               1,   4, 0xB4, 0 },
+  { "DBSTP_SCRHIT",              "STOP BACKGROUND HIT CHECKS", 1,  18, 0xB5, 0 },
+  { "DBSTP_CAMERA",              "STOP CAMERA",            1,  22, 0xB6, 0 },
+  { "DBSTP_ALLHIT",              "STOP ALL HIT CHECKS",        1,  32, 0xB7, 0 },
+};
+
+static_assert (DebugFlagsRetail + std::size (debug_flags_extra) < DebugFlagsTotal);
+
+// First 'needle' within 'len' bytes after 'from'
+uint8_t*
+FindAfter (uint8_t* from, size_t len, std::initializer_list <uint8_t> needle)
+{
+  for (uint8_t* p = from; p + needle.size () <= from + len; ++p)
+  {
+    if (std::equal (needle.begin (), needle.end (), p))
+      return p;
+  }
+
+  return nullptr;
+}
+
+// Re-targets a RIP-relative operand (disp32 at 'disp', instruction ending at 'end')
+void
+WriteRipTarget (uint8_t* disp, uint8_t* end, const void* target)
+{
+  const intptr_t rel =
+    reinterpret_cast <intptr_t> (target) - reinterpret_cast <intptr_t> (end);
+
+  SK_ReleaseAssert (rel >= INT32_MIN && rel <= INT32_MAX);
+
+  const auto rel32 = static_cast <int32_t> (rel);
+
+  WriteCode (disp, &rel32, 4);
+}
+
+bool
+InstallDebugFlags (void)
+{
+  if (! (FindSite (site_flagfind) && FindSite (site_flagsync) && FindSite (site_flagclear)))
+    return false;
+
+  auto* image = reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+  auto* find  = site_flagfind.addr;
+  auto* sync  = site_flagsync.addr;
+  auto* clear = site_flagclear.addr;
+  auto* table = DecodeRipTarget (find, 3, 7) - 0x18;
+
+  // Every operand must point where this build's table layout says
+  if ( DecodeRipTarget (find + 7, 3, 7) != table + 0x18 + DebugFlagsRetail * sizeof (debug_flag_s) ||
+       DecodeRipTarget (sync,     3, 7) != table + 0x34 ||
+       DecodeRipTarget (clear,    3, 7) != table + 0x30 )
+  {
+    SK_LOGi0 (L"Debug flag table: unexpected layout");
+    return false;
+  }
+
+  // The display and reset loops end with cmp <count>,20h | jb <loop>
+  uint8_t* sync_end  = FindAfter (sync,  0x600, { 0x83, 0xFF, 0x20, 0x0F, 0x82 });
+  uint8_t* clear_end = FindAfter (clear, 0x600, { 0x41, 0x83, 0xFA, 0x20, 0x0F, 0x82 });
+
+  auto LoopsBack = [](uint8_t* jb, uint8_t* start) -> bool
+  {
+    uint8_t* target = DecodeRipTarget (jb, 2, 6);
+    return target > start && target < jb;
+  };
+
+  if ( sync_end  == nullptr || ! LoopsBack (sync_end  + 3, sync) ||
+       clear_end == nullptr || ! LoopsBack (clear_end + 4, clear) )
+  {
+    SK_LOGi0 (L"Debug flag table: loop ends not found");
+    return false;
+  }
+
+  // The lookup reads the found entry as [image + index * 32 + table field] (field rva in disp32)
+  const auto table_rva =
+    static_cast <uint32_t> (table - image);
+
+  std::vector <uint8_t *> fields;
+
+  for (uint8_t* p = find; p < find + 0x800; ++p)
+  {
+    uint32_t value = 0;
+    memcpy (&value, p, 4);
+
+    if (value == table_rva + 0x10 || value == table_rva + 0x14 || value == table_rva + 0x18)
+      fields.push_back (p);
+  }
+
+  if (fields.size () != 7)
+  {
+    SK_LOGi0 (L"Debug flag table: %zu field reads instead of 7", fields.size ());
+    return false;
+  }
+
+  // The copy must be reachable as a positive 32-bit offset from the image
+  auto* copy =
+    reinterpret_cast <debug_flag_s *> (AllocAbove (reinterpret_cast <uintptr_t> (image), 4096));
+
+  if (copy == nullptr || reinterpret_cast <uint8_t *> (copy) + 4096 - image > INT32_MAX)
+  {
+    SK_LOGi0 (L"Debug flag table: no memory near the image");
+    return false;
+  }
+
+  memcpy (copy, table, DebugFlagsRetail * sizeof (debug_flag_s));
+
+  size_t count = DebugFlagsRetail;
+
+  for (const auto& flag : debug_flags_extra)
+    copy [count++] = flag;
+
+  while (count < DebugFlagsTotal)
+    copy [count++] = copy [0];
+
+  auto* copy_bytes = reinterpret_cast <uint8_t *> (copy);
+
+  WriteRipTarget (find  + 3,  find  + 7,  copy_bytes + 0x18);
+  WriteRipTarget (find  + 10, find  + 14, copy_bytes + 0x18 + DebugFlagsTotal * sizeof (debug_flag_s));
+  WriteRipTarget (sync  + 3,  sync  + 7,  copy_bytes + 0x34);
+  WriteRipTarget (clear + 3,  clear + 7,  copy_bytes + 0x30);
+
+  const auto copy_rva =
+    static_cast <uint32_t> (copy_bytes - image);
+
+  for (uint8_t* p : fields)
+  {
+    uint32_t value = 0;
+    memcpy (&value, p, 4);
+
+    value = value - table_rva + copy_rva;
+
+    WriteCode (p, &value, 4);
+  }
+
+  WriteByte (sync_end  + 2, DebugFlagsTotal);
+  WriteByte (clear_end + 3, DebugFlagsTotal);
+
+  SK_LOGi0 (L"Debug flag table @ %p copied to %p with %zu more flags",
+              table, copy, std::size (debug_flags_extra));
+
+  // Their names and help lines: the menu looks up messages DBG_FLAG_0x## and DBG_FLAG_HELP_0x##,
+  //   which are added to the game's message file the first time one is asked for
+  for (const auto& flag : debug_flags_extra)
+  {
+    added_message_s name = { },
+                    help = { };
+
+    snprintf (name.name, sizeof (name.name), "DBG_FLAG_0x%02x",      flag.slot);
+    snprintf (help.name, sizeof (help.name), "DBG_FLAG_HELP_0x%02x", flag.slot);
+
+    name.id   = MessageEventId (name.name);
+    name.text = flag.name;
+    help.id   = MessageEventId (help.name);
+    help.text = flag.desc;
+
+    debug_flag_names.push_back (name);
+    debug_flag_helps.push_back (help);
+  }
+
+  if (FindSite (site_msgset) && FindSite (site_msgres))
+  {
+    if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Text Set",
+                                        site_msgset.addr,
+                                        MessageTextSet_Detour,
+               static_cast_p2p <void> (&MessageTextSet_Original) ) &&
+         MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Resource Set",
+                                        site_msgres.addr,
+                                        MessageResSet_Detour,
+               static_cast_p2p <void> (&MessageResSet_Original) ) )
+    {
+      MH_QueueEnableHook (site_msgset.addr);
+      MH_QueueEnableHook (site_msgres.addr);
+    }
+  }
+
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Frame-rate fixes
+//
+//   Places that step something by a fixed amount every frame, so it ran faster
+//     above 60 FPS.  Each stub scales the step by the game's frame time factor
+//       ("step": 1.0 at 60 FPS, 0.5 at 120 FPS), read through the camera turn's
+//         getter (site_frametime).  With the setting off the step is 1.0 and every
+//           stub does exactly what the game's own code does.
+//
+//   Every group was measured in game at 60 vs 120 FPS (and most uncapped) with
+//     the same changes made live.  A group is installed only if all of its
+//       signatures are found, with the expected number of matches.
+//
+//   Stubs keep every register and flag except the ones the replaced instructions
+//     write, so they can be entered by a jump from the middle of a function.
+//////////////////////////////////////////////////////////////////////////////
+struct alignas (16) rate_data_s
+{
+  float    step;            // Frame time factor this frame, clamped (1.0 while off)
+  int32_t  step256;         // ... x 256, rounded: fixed-point frame countdowns
+  uint32_t step_q16;        // ... x 65536, rounded: per-frame chance gates
+  uint32_t lcg;             // State of the chance gates' random numbers
+  float    one, x256, x65536,
+           step_min,        // Never divide by zero, or step a whole second at once
+           step_max;
+  volatile uint8_t enabled; // Set by nier.cpp (FAR.FrameRate/FixAnimations)
+  uint8_t  pad [3];
+  float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
+  float    x60;             // UI frame time (seconds) -> step
+  uint8_t  pad2 [8];        // (64 bytes total: the stubs start at +64)
+};
+
+static_assert (sizeof (rate_data_s) == 64);
+
+rate_data_s* rate         = nullptr;
+uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
+bool         rate_wanted  = true;    // Set by nier.cpp
+int          rate_groups  = 0,       // Groups installed ...
+             rate_total   = 0;       // ... out of
+
+struct rate_group_s
+{
+  const char* name;
+  bool        installed = false;
+};
+
+rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
+             rate_plship    { "Player ship move (Pl0000, Ending E)" },
+             rate_shippush  { "Ship push (knockback, both ships)" },
+             rate_water     { "Water surface scrolling" },
+             rate_flyers    { "Et0005 sky flyers" },
+             rate_crossfade { "Lighting crossfades" },
+             rate_shmup     { "Shoot 'em up flyers (Em0030)" },
+             rate_route     { "Shoot 'em up flyer routes" },
+             rate_laser     { "Shoot 'em up laser (ShootingLaserAction)" },
+             rate_beam      { "Shoot 'em up laser (owner state machine)" },
+             rate_sway      { "Shoot 'em up camera sway" },
+             rate_stop      { "Position jump input stop (stopFrame)" },
+             rate_chase     { "Scripted camera chase" },
+             rate_routemove { "hap RouteMove (hacking moving walls)" },
+             rate_facing    { "Shoot 'em up flyer facing sway (Em0030)" },
+             rate_rumble    { "Controller rumble fades" },
+             rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
+             rate_signals   { "Script signals (history)" },
+             rate_triggers  { "Script event triggers (kept signals)" },
+             rate_menulist  { "Menu list scrolling" };
+
+// All matches of a pattern, or none unless there are exactly 'count'
+std::vector <uint8_t *>
+FindAll (const char* name, const char* pattern, ptrdiff_t offset, size_t count = 1)
+{
+  std::vector <uint8_t> bytes, mask;
+  std::vector <uint8_t *> found;
+
+  if (! ParsePattern (pattern, bytes, mask) || mask [0] == 0x00)
+    return found;
+
+  for ( uint8_t* p = ScanCode (bytes, mask);
+                 p != nullptr;
+                 p = ScanCode (bytes, mask, p + 1) )
+  {
+    found.push_back (p + offset);
+  }
+
+  if (found.size () != count)
+  {
+    SK_LOGi0 (L"Signature %hs: %zu matches, expected %zu", name, found.size (), count);
+    found.clear ();
+  }
+
+  return found;
+}
+
+// sse op xmm, dword ptr [rip+target]  (prefix F3 = scalar single, op e.g. 59h = mulss)
+void
+SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t prefix = 0xF3)
+{
+  e.bytes ({ prefix });
+  if (xmm >= 8)
+    e.bytes ({ 0x44 });
+  e.bytes ({ 0x0F, op, static_cast <uint8_t> (0x05 | ((xmm & 7) << 3)) });
+  e.rip   (target);
+}
+
+constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
+                  sse_subss = 0x5C, sse_minss = 0x5D, sse_divss = 0x5E, sse_maxss = 0x5F;
+constexpr uint8_t cc_ae     = 0x3;
+
+void
+CopyCode (emitter_s& e, const uint8_t* src, size_t len)
+{
+  memcpy (e.p, src, len);
+  e.p += len;
+}
+
+// The shared routine: rate->step = enabled ? clamp (frame time factor) : 1.0, and its
+//   fixed-point forms.  Every thread that runs a stub writes the same values each frame.
+uint8_t*
+BuildRateStep (emitter_s& e, uint8_t* timer, uint8_t* getter)
+{
+  uint8_t* fn = e.p;
+
+  e.bytes ({ 0x9C, 0x50, 0x51 });                                 // pushfq | push rax | push rcx
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  SseRip  (e, sse_movss, 0, &rate->one);                          // xmm0 = 1.0
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                  // lea rcx,[timer]
+  e.call  (getter);                                               // xmm0 = frame time factor (leaf: rax, xmm0)
+  SseRip  (e, sse_maxss, 0, &rate->step_min);
+  SseRip  (e, sse_minss, 0, &rate->step_max);
+  e.bind8 (off);
+  SseRip  (e, sse_store, 0, &rate->step);
+  SseRip  (e, sse_mulss, 0, &rate->x256);
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step256);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  SseRip  (e, sse_mulss, 0, &rate->x65536);
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step_q16);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0x59, 0x58, 0x9D, 0xC3 });                           // pop rcx | pop rax | popfq | ret
+
+  return fn;
+}
+
+// Menu list widgets: progress += xmm6 (1.0) | jmp over the clamp, at 'site' (6 bytes).  The
+//   world time step is frozen in menus, so this adds the UI frame time x 60 instead.  xmm2 is
+//     kept in a slot of its own; flags are dead here (the next instruction is an add).
+uint8_t*
+BuildRateMenuListAdd (emitter_s& e, uint8_t* site)
+{
+  auto* keep = reinterpret_cast <float *> (e.p);
+  *keep = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+  uint8_t* back = site + 6 + static_cast <int8_t> (site [5]);     // the jmp's target
+
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_store, 2, keep);                                // movss [keep],xmm2
+  SseRip  (e, sse_movss, 2, ui_frame_time);                       // xmm2 = UI frame time
+  SseRip  (e, sse_mulss, 2, &rate->x60);
+  SseRip  (e, sse_maxss, 2, &rate->step_min);
+  SseRip  (e, sse_minss, 2, &rate->step_max);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xCA });                           // addss xmm1,xmm2
+  SseRip  (e, sse_movss, 2, keep);                                // movss xmm2,[keep]
+  e.jmp   (back);
+  e.bind8 (off);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xCE });                           // addss xmm1,xmm6 (original)
+  e.jmp   (back);
+
+  return stub;
+}
+
+// Menu list widgets' end test: movss xmm0,[length] | subss xmm0,xmm6 (12 bytes at 'site'),
+//   then comiss xmm0,[progress]: the step ends once progress passes length - 1.0, one frame
+//     early.  With the progress scaled, subtract the same UI step.  Flags are dead (comiss next).
+uint8_t*
+BuildRateMenuListEnd (emitter_s& e, uint8_t* site)
+{
+  auto* keep = reinterpret_cast <float *> (e.p);
+  *keep = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_movss, 0, ui_frame_time);                       // xmm0 = UI frame time
+  SseRip  (e, sse_mulss, 0, &rate->x60);
+  SseRip  (e, sse_maxss, 0, &rate->step_min);
+  SseRip  (e, sse_minss, 0, &rate->step_max);
+  SseRip  (e, sse_store, 0, keep);                                // [keep] = step
+  CopyCode (e, site, 8);                                          // movss xmm0,[length]
+  SseRip  (e, sse_subss, 0, keep);                                // xmm0 -= step
+  e.jmp   (site + 12);
+  e.bind8 (off);
+  CopyCode (e, site, 12);                                         // original
+  e.jmp   (site + 12);
+
+  return stub;
+}
+
+// <len bytes of the original> | xmm *= step
+uint8_t*
+BuildRateLoadScale (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, len);
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// A per-frame decay  xmm0 (double) *= k  with  mulsd xmm0,[rip+k]  (8 bytes at 'site'), xmm1 free:
+//   xmm0 *= max (0, 1 + (k - 1) x step).  With the per-frame amount scaled by step too, the sum
+//     over the whole decay stays s0 / (1 - k) at any frame rate (and is k per frame at 60 FPS).
+uint8_t*
+BuildRateDecayDouble (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF2 && site [1] == 0x0F && site [2] == 0x59 && site [3] == 0x05);
+
+  const double k = *reinterpret_cast <const double *> (DecodeRipTarget (site, 4, 8));
+
+  auto* consts = reinterpret_cast <double *> (e.p);
+  consts [0] = k - 1.0;
+  consts [1] = 1.0;
+  consts [2] = 0.0;
+  e.p += 32;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0xF3, 0x0F, 0x5A, 0x0D }); e.rip (&rate->step);     // cvtss2sd xmm1,[step]
+  e.bytes ({ 0xF2, 0x0F, 0x59, 0x0D }); e.rip (&consts [0]);     // mulsd    xmm1,[k - 1]
+  e.bytes ({ 0xF2, 0x0F, 0x58, 0x0D }); e.rip (&consts [1]);     // addsd    xmm1,[1.0]
+  e.bytes ({ 0xF2, 0x0F, 0x5F, 0x0D }); e.rip (&consts [2]);     // maxsd    xmm1,[0.0]
+  e.bytes ({ 0xF2, 0x0F, 0x59, 0xC1 });                           // mulsd    xmm0,xmm1
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// xmm *= step | <len bytes of the original>  (an addss of the per-frame amount in xmm)
+uint8_t*
+BuildRateScaleThenAdd (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  CopyCode (e, site, len);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// <F3 0F op xmm,[rip+x]> (8 bytes, moved) | xmm *= step
+uint8_t*
+BuildRateRipScale (emitter_s& e, uint8_t* site, int xmm)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && (site [3] & 0xC7) == 0x05);
+
+  uint8_t* stub = e.p;
+
+  e.bytes  ({ 0xF3, 0x0F, site [2], site [3] });
+  e.rip    (DecodeRipTarget (site, 4, 8));
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  e.jmp    (site + 8);
+
+  return stub;
+}
+
+// <len bytes of the original> | xmm /= step  (a period in frames)
+uint8_t*
+BuildRateLoadDivide (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, len);
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_divss, xmm, &rate->step);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// <keep bytes of the original> | xmm +/-= step, in place of total bytes (an add or subtract of 1.0)
+uint8_t*
+BuildRateAddStep (emitter_s& e, uint8_t* site, size_t keep, size_t total, int xmm, bool subtract)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, keep);
+  e.call   (rate_step_fn);
+  SseRip   (e, subtract ? sse_subss : sse_addss, xmm, &rate->step);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// addss xmm1,[reg+disp32] (8 bytes)  ->  xmm1 += [reg+disp32] * step
+uint8_t*
+BuildRateAddScaledMem (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 && (site [3] & 0xF8) == 0x88);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x10, static_cast <uint8_t> (site [3] & 0xC7) }); // movss xmm0,[reg+disp32]
+  CopyCode (e, site + 4, 4);
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_mulss, 0, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// addss xmm0,[rip+x] (8 bytes)  ->  xmm0 += [x] * step
+uint8_t*
+BuildRateAddScaledRip (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 && site [3] == 0x05);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  SseRip  (e, sse_movss, 1, DecodeRipTarget (site, 4, 8));
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_mulss, 1, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC1 });                           // addss xmm0,xmm1
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// call vec4 add ([rcx] = [rdx] + [r8])  ->  [rcx] = [rdx] + [r8] * step  (volatile registers are free)
+uint8_t*
+BuildRateVecAdd (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  e.bytes ({ 0x0F, 0xC6, 0xC0, 0x00 });                           // shufps xmm0,xmm0,0
+  e.bytes ({ 0x41, 0x0F, 0x10, 0x08 });                           // movups xmm1,[r8]
+  e.bytes ({ 0x0F, 0x59, 0xC8 });                                 // mulps  xmm1,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x02 });                                 // movups xmm0,[rdx]
+  e.bytes ({ 0x0F, 0x58, 0xC1 });                                 // addps  xmm0,xmm1
+  e.bytes ({ 0x0F, 0x11, 0x01 });                                 // movups [rcx],xmm0
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// CF = (random 0-65535 < step x 65536): passes with chance 'step'.  Uses only eax.
+void
+EmitRateGate (emitter_s& e)
+{
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->lcg);                   // mov eax,[lcg]
+  e.bytes ({ 0x69, 0xC0, 0x0D, 0x66, 0x19, 0x00 });               // imul eax,eax,1664525
+  e.bytes ({ 0x05, 0x5F, 0xF3, 0x6E, 0x3C });                     // add eax,1013904223
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->lcg);                   // mov [lcg],eax
+  e.bytes ({ 0xC1, 0xE8, 0x10 });                                 // shr eax,16
+  e.bytes ({ 0x3B, 0x05 }); e.rip (&rate->step_q16);              // cmp eax,[step_q16]
+}
+
+// cvttss2si eax,xmm0 | test eax,eax (then jne): a per-frame roll that passes when eax = 0.
+//   It is also let through only with chance 'step', so it passes as often per second.
+uint8_t*
+BuildRateGateTest (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, 6);
+  e.jcc   (cc_ne, site + 6);
+  EmitRateGate (e);
+  auto fail = e.jcc8 (cc_ae);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor eax,eax (ZF = 1: passes)
+  e.jmp   (site + 6);
+  e.bind8 (fail);
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0 });         // mov eax,1 | test eax,eax
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+// call rand (then eax % 200 == 0 rolls): with chance 1 - step returns 1 instead (no roll)
+//
+//  Steam links rand into the executable (call rel32, 5 bytes), the Microsoft Store release
+//    imports it from the C runtime (call [rip+slot], 6 bytes): the stub calls it the same way.
+uint8_t*
+BuildRateGateCall (emitter_s& e, uint8_t* site)
+{
+  const bool     imported = (site [0] == 0xFF && site [1] == 0x15);
+  const size_t   len      = imported ? 6 : 5;
+  uint8_t*       rand_fn  = imported ? DecodeRipTarget (site, 2, 6)  // IAT slot
+                                     : DecodeRipTarget (site, 1, 5); // rand
+  uint8_t*       stub     = e.p;
+
+  EmitRateGate (e);
+  auto fail = e.jcc8 (cc_ae);
+  if (imported) { e.bytes ({ 0xFF, 0x15 }); e.rip (rand_fn); }      // call [slot]
+  else            e.call  (rand_fn);
+  e.jmp   (site + len);
+  e.bind8 (fail);
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                     // mov eax,1
+  e.jmp   (site + len);
+
+  return stub;
+}
+
+// mov eax,[...] (first bytes) <rest> -> the same with shl eax,8: a frame count loaded x 256
+uint8_t*
+BuildRateLoadX256 (emitter_s& e, uint8_t* site, size_t first, size_t total)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, first);
+  e.bytes  ({ 0xC1, 0xE0, 0x08 });                                // shl eax,8
+  CopyCode (e, site + first, total - first);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// dec dword ptr [mem] (FF /1, dec_len bytes) <cmp ...>  ->  sub [mem],step256 <cmp ...>
+uint8_t*
+BuildRateSubMem (emitter_s& e, uint8_t* site, size_t dec_len, size_t total)
+{
+  SK_ReleaseAssert (site [0] == 0xFF && (site [1] & 0x38) == 0x08);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x50 });                                             // push rax
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  e.bytes ({ 0x29, static_cast <uint8_t> (site [1] & 0xC7) });    // sub [mem],eax
+  CopyCode (e, site + 2, dec_len - 2);
+  e.bytes ({ 0x58 });                                             // pop rax
+  CopyCode (e, site + dec_len, total - dec_len);
+  e.jmp   (site + total);
+
+  return stub;
+}
+
+// dec eax | <mov [...],eax>  ->  sub eax,step256 | <mov [...],eax>
+uint8_t*
+BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
+{
+  SK_ReleaseAssert (site [0] == 0xFF && site [1] == 0xC8);
+
+  uint8_t* stub = e.p;
+
+  e.call   (rate_step_fn);
+  e.bytes  ({ 0x2B, 0x05 }); e.rip (&rate->step256);              // sub eax,[step256]
+  CopyCode (e, site + 2, total - 2);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// Replaces calls of the game's int (step + 0.99): 1 per frame at any rate above 60 FPS, so
+//   a countdown of n frames was over in n frames.  Returns the whole frames that have
+//     passed since this call site's last call instead, carrying the rest over.  The game
+//       may clobber eax, xmm0 and flags across the call; this keeps the rest.
+uint8_t*
+BuildRateWholeFrames (emitter_s& e, float* acc)
+{
+  uint8_t* fn = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  SseRip  (e, sse_movss, 0, acc);
+  SseRip  (e, sse_addss, 0, &rate->step);                         // xmm0 = acc + step
+  e.bytes ({ 0xF3, 0x0F, 0x2C, 0xC0 });                           // cvttss2si eax,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x2A, 0xC8 });                           // cvtsi2ss xmm1,eax
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
+  SseRip  (e, sse_store, 0, acc);                                 // acc = the fraction left
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0xC3 });                                             // ret
+
+  return fn;
+}
+
+// A chase factor t, applied as cur += (target - cur) x t once per frame, made frame-rate
+//   independent: xmm0 = 1 - (1 - xmm0)^step.  Left alone outside 0 < t < 1 and at step 1.0
+//     (the setting off, or 60 FPS).  Keeps every other register and the flags.
+//       2^(step x log2 (1 - t)) in x87: fyl2x, then 2^x = 2^int x (2^frac - 1 + 1).
+//   'inverse' raises to 1 / step instead: the game's own factor back from a corrected one,
+//     where the game mixes it with other factors or keeps it for the next frame.
+uint8_t*
+BuildRateChase (emitter_s& e, bool inverse = false)
+{
+  uint8_t* fn = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2E, 0x0D }); e.rip (&rate->one);            // ucomiss xmm1,[one]
+  auto at_one = e.jcc8 (cc_e);
+  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0xC1 });                                 // comiss xmm0,xmm1
+  auto low  = e.jcc8 (cc_be);
+  e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (&rate->one);            // comiss xmm0,[one]
+  auto high = e.jcc8 (cc_ae);
+  SseRip  (e, sse_movss, 1, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                           // subss xmm1,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x0C, 0x24 });                     // movss [rsp],xmm1      (1 - t)
+  if (inverse) {
+    e.bytes ({ 0xD9, 0xE8, 0xD8, 0x35 }); e.rip (&rate->step);    // fld1 | fdiv [step]
+  } else {
+    e.bytes ({ 0xD9, 0x05 }); e.rip (&rate->step);                // fld [step]
+  }
+  e.bytes ({ 0xD9, 0x04, 0x24 });                                 // fld [rsp]
+  e.bytes ({ 0xD9, 0xF1 });                                       // fyl2x                 x = step log2 (1 - t)
+  e.bytes ({ 0xD9, 0xC0, 0xD9, 0xFC });                           // fld st0 | frndint
+  e.bytes ({ 0xDC, 0xE9 });                                       // fsub st1,st0          frac, int
+  e.bytes ({ 0xD9, 0xC9, 0xD9, 0xF0 });                           // fxch st1 | f2xm1
+  e.bytes ({ 0xD9, 0xE8, 0xDE, 0xC1 });                           // fld1 | faddp st1,st0
+  e.bytes ({ 0xD9, 0xFD, 0xDD, 0xD9 });                           // fscale | fstp st1
+  e.bytes ({ 0xD9, 0x1C, 0x24 });                                 // fstp [rsp]            (1 - t)^step
+  SseRip  (e, sse_movss, 0, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0x04, 0x24 });                     // subss xmm0,[rsp]
+  e.bind8 (at_one);
+  e.bind8 (low);
+  e.bind8 (high);
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x9D, 0xC3 });                                       // popfq | ret
+
+  return fn;
+}
+
+// movaps xmm0,xmmN | call chase | movaps xmmN,xmm0, keeping xmm0
+void
+EmitRateChase (emitter_s& e, uint8_t* chase, int xmm)
+{
+  const uint8_t n = static_cast <uint8_t> (xmm & 7);
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  if (xmm >= 8) e.bytes ({ 0x41 });
+  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | n) });     // movaps xmm0,xmmN
+  e.call  (chase);
+  if (xmm >= 8) e.bytes ({ 0x44 });
+  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | (n << 3)) }); // movaps xmmN,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+}
+
+// <len bytes of the original> | chase-correct each register in xmms
+uint8_t*
+BuildRateChaseAfter (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, std::initializer_list <int> xmms)
+{
+  uint8_t* stub = e.p;
+  CopyCode (e, site, len);
+  for (int x : xmms)
+    EmitRateChase (e, chase, x);
+  e.jmp   (site + len);
+
+  return stub;
+}
+
+// The +694 lag filter: t = prev + (t - prev) x k every frame, k corrected the same way.
+//   mulss xmm7,[rsi+694h] -> xmm7 *= chase (k)
+uint8_t*
+BuildRateChaseLag (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x86 }); e.i32 (0x694);            // movss xmm0,[rsi+694h]
+  e.call  (chase);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xF8 });                           // mulss xmm7,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// movss [rsi+698h],xmm9 -> stores unchase (xmm9): the lag filter's previous factor stays
+//   the game's own, so it compares with this frame's uncorrected one
+uint8_t*
+BuildRateChaseKeep (emitter_s& e, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x41, 0x0F, 0x28, 0xC1 });                           // movaps xmm0,xmm9
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x86 }); e.i32 (0x698);            // movss [rsi+698h],xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 9);
+
+  return stub;
+}
+
+// mulss xmm0,xmm7 | addss xmm9,xmm0: xmm9 = p x rate + (1 - p) x chase factor, mixed
+//   from the game's own factor and corrected once; xmm0 left as the game leaves it
+uint8_t*
+BuildRateChaseMix (emitter_s& e, uint8_t* chase, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  e.bytes ({ 0x0F, 0x28, 0xC8 });                                 // movaps xmm1,xmm0      (1 - p)
+  e.bytes ({ 0x0F, 0x28, 0xC7 });                                 // movaps xmm0,xmm7
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x58, 0xC8 });                     // addss xmm9,xmm0
+  EmitRateChase (e, chase, 9);
+  e.bytes ({ 0x0F, 0x28, 0xC1 });                                 // movaps xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC7 });                           // mulss xmm0,xmm7
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 9);
+
+  return stub;
+}
+
+// mulss xmm8,xmm7 -> xmm8 *= unchase (xmm7)
+uint8_t*
+BuildRateChaseUnMul (emitter_s& e, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x28, 0xC7 });                                 // movaps xmm0,xmm7
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x59, 0xC0 });                     // mulss xmm8,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// mulss xmmN,[rip+c] (re-emitted, since it is rip-relative) | chase-correct xmmN
+uint8_t*
+BuildRateChaseMul (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+  SseRip  (e, sse_mulss, xmm, DecodeRipTarget (site, len - 4, len));
+  EmitRateChase (e, chase, xmm);
+  e.jmp   (site + len);
+
+  return stub;
+}
+
+float
+ReadRipFloat (uint8_t* instr, size_t disp_offset, size_t instr_len)
+{
+  float v = 0.0f;
+  memcpy (&v, DecodeRipTarget (instr, disp_offset, instr_len), sizeof (v));
+  return v;
+}
+
+// <first bytes of the original> | edx = round (edx / step) | <rest>: a duration given in
+//   60 FPS frames, converted to frames at the current rate where it is set.  Uses xmm0.
+uint8_t*
+BuildRateFramesEdx (emitter_s& e, uint8_t* site, size_t first, size_t total)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, first);
+  e.call   (rate_step_fn);
+  e.bytes  ({ 0xF3, 0x0F, 0x2A, 0xC2 });                          // cvtsi2ss xmm0,edx
+  SseRip   (e, sse_divss, 0, &rate->step);
+  e.bytes  ({ 0xF3, 0x0F, 0x2D, 0xD0 });                          // cvtss2si edx,xmm0
+  CopyCode (e, site + first, total - first);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script frame waits
+//
+//   The script library (core/corehap.dat) defines sleep(n = 1) and WaitFunc(n) as
+//     n.times { Fiber.yield }: n frames, not n/60 s, while wait(n = 1) right next to them
+//       counts n/60 s down by delta_time.  When the library's bytecode is read (mruby
+//         read_irep), 'def sleep' and 'def WaitFunc' are given wait's body instead, and
+//           the file's CRC is updated.  Scripts read before then (none: the library is
+//             read at boot) and scripts with their own sleep are left alone.
+//////////////////////////////////////////////////////////////////////////////
+using ScriptReadIrep_pfn = void*    (*)(void* mrb, uint8_t* bin);
+using ScriptCrc16_pfn    = uint16_t (*)(const uint8_t* src, size_t len);
+
+ScriptReadIrep_pfn ScriptReadIrep_Original = nullptr;
+ScriptCrc16_pfn    ScriptCrc16             = nullptr;
+
+uint32_t ReadBE32 (const uint8_t* p) { return (uint32_t (p [0]) << 24) | (uint32_t (p [1]) << 16) | (uint32_t (p [2]) << 8) | p [3]; }
+uint16_t ReadBE16 (const uint8_t* p) { return  static_cast <uint16_t> ((p [0] << 8) | p [1]); }
+
+void WriteBE32 (uint8_t* p, uint32_t v) { p [0] = uint8_t (v >> 24); p [1] = uint8_t (v >> 16); p [2] = uint8_t (v >> 8); p [3] = uint8_t (v); }
+
+// One irep record: header, code (aligned to 4 bytes), literal pool, symbols.  Child
+//   records follow it, depth first.  Returns the end of this record, or nullptr.
+struct script_irep_s {
+  uint8_t*                       iseq = nullptr;
+  uint32_t                       ilen = 0;
+  uint16_t                       rlen = 0;
+  std::vector <std::string_view> syms;
+};
+
+uint8_t*
+ReadScriptIrep (uint8_t* p, const uint8_t* end, script_irep_s* irep)
+{
+  // size (u32), nlocals (u16), nregs (u16), rlen (u16), ilen (u32)
+  if (p + 14 > end)
+    return nullptr;
+
+  const uint16_t rlen = ReadBE16 (p + 8);
+  const uint32_t ilen = ReadBE32 (p + 10);
+                    p += 14;
+                    p += (-reinterpret_cast <intptr_t> (p)) & 3; // Code is aligned to 4 bytes
+
+  uint8_t* iseq = p;
+
+  if (ilen > size_t (end - p) / 4)
+    return nullptr;
+
+  p += size_t (ilen) * 4;
+
+  if (p + 4 > end)
+    return nullptr;
+
+  // Literal pool: type (u8), length (u16), bytes
+  const uint32_t plen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < plen; ++i)
+  {
+    if (p + 3 > end) return nullptr;
+    p += 3 + ReadBE16 (p + 1);
+  }
+
+  if (p + 4 > end)
+    return nullptr;
+
+  // Symbols: length (u16, FFFF = none), bytes, NUL
+  const uint32_t slen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < slen; ++i)
+  {
+    if (p + 2 > end) return nullptr;
+    const uint16_t len = ReadBE16 (p); p += 2;
+    if (len == 0xFFFF) { if (irep != nullptr) irep->syms.emplace_back (); continue; }
+    if (p + len + 1 > end) return nullptr;
+    if (irep != nullptr) irep->syms.emplace_back (reinterpret_cast <const char *> (p), len);
+    p += len + 1;
+  }
+
+  if (irep != nullptr)
+  {
+    irep->iseq = iseq;
+    irep->ilen = ilen;
+    irep->rlen = rlen;
+  }
+
+  return p;
+}
+
+// Skips a record and all of its children; returns the end, or nullptr
+uint8_t*
+SkipScriptIrepTree (uint8_t* p, const uint8_t* end, int depth = 0)
+{
+  script_irep_s irep;
+
+  if (depth > 64 || (p = ReadScriptIrep (p, end, &irep)) == nullptr)
+    return nullptr;
+
+  for (uint16_t i = 0; i < irep.rlen && p != nullptr; ++i)
+    p = SkipScriptIrepTree (p, end, depth + 1);
+
+  return p;
+}
+
+// wait (n = 1) in the library, 22 instructions:
+//
+//    0  ENTER  A=0 B=64 C=0         8  JMP    +8 -> 16           16  MOVE   R4 R3
+//    1  JMP    +2 -> 3  (no arg)    9  GETCONST R4 :Fiber        17  LOADI  R5 0
+//    2  JMP    +2 -> 4  (n given)  10  SEND   R4 .yield          18  GT     R4 > R5
+//    3  LOADI  R1 1                11-15  t -= delta_time        19  JMPIF  R4 -10 -> 9
+//    4-7  t = n / 60.0                                           20  LOADNIL / 21 RETURN
+//
+//   sleep is pointed at this body, but the library and the game's scripts use a bare
+//     sleep only as a poll: 'sleep until window_prompt? == 2', wait_signal's 'sleep;
+//       check?', and so on (all 400 scripts checked: 41 bare sleep calls, all polls;
+//         sleep (n) only as sleep (10) twice and sleep (1) once; every wait (n) passes a
+//           positive constant; bare wait and WaitFunc are never called).  Waiting 1/60 s
+//             by time there polls only every few frames above 60 FPS, and a state that
+//               lasts a single frame is missed: e.g. Ending E's continue prompt closed
+//                 in the 2-15 ms between state 2 and the menu hangs the script forever.
+//
+//   So a call with no argument starts at t = 0 (pc 3: LOADI R1 0), and the loop yields
+//     before its first test (pc 8: JMP +1, a do-while): a bare sleep is exactly one
+//       frame, as in the unmodified game, and sleep (n) / wait (n) with n > 0 are
+//         unchanged, since such a loop always ran its body at least once anyway.
+bool
+PatchScriptBareSleep (uint8_t* iseq, uint32_t ilen)
+{
+  constexpr uint32_t op_loadi = 0x03,
+                     op_jmp   = 0x17,
+                     op_jmpif = 0x18,
+                     sbx_bias = 0x7FFF;
+
+  auto make_asbx = [&](uint32_t op, uint32_t a, int sbx) -> uint32_t
+  {
+    return (a << 23) | ((static_cast <uint32_t> (sbx + static_cast <int> (sbx_bias)) & 0xFFFF) << 7) | op;
+  };
+
+  if (ilen != 22)
+    return false;
+
+  if (ReadBE32 (iseq +  3 * 4)         != make_asbx (op_loadi, 1,   1) ||
+      ReadBE32 (iseq +  8 * 4)         != make_asbx (op_jmp,   0,   8) ||
+     (ReadBE32 (iseq + 19 * 4) & 0x7F) != op_jmpif)
+    return false;
+
+  WriteBE32 (iseq + 3 * 4, make_asbx (op_loadi, 1, 0));
+  WriteBE32 (iseq + 8 * 4, make_asbx (op_jmp,   0, 1));
+
+  return true;
+}
+
+// Returns the number of methods redirected to wait (0 if this is not the library)
+int
+PatchScriptFrameWaits (uint8_t* bin, bool* bare_sleep)
+{
+  constexpr uint8_t op_lambda = 0x40,
+                    op_method = 0x46;
+
+  *bare_sleep = false;
+
+  if (memcmp (bin, "RITE0003", 8) != 0 || memcmp (bin + 0x16, "IREP", 4) != 0)
+    return 0;
+
+  const size_t size = ReadBE32 (bin + 0x0A);
+
+  if (size < 0x40 || size > 16 * 1024 * 1024)
+    return 0;
+
+  const uint8_t* end = bin + size;
+  script_irep_s  top;
+  uint8_t*       kids = ReadScriptIrep (bin + 0x22, end, &top); // Top-level irep record
+
+  if (kids == nullptr || top.ilen == 0)
+    return 0;
+
+  uint8_t*                              iseq = top.iseq;
+  const uint32_t                        ilen = top.ilen;
+  const std::vector <std::string_view>& syms = top.syms;
+
+  // def <name> = LAMBDA rA irep Bz | METHOD rA' sym B
+  uint8_t* lambda_sleep = nullptr,
+         * lambda_func  = nullptr;
+  int      wait_irep    = -1;
+
+  for (uint32_t i = 1; i < ilen; ++i)
+  {
+    const uint32_t w    = ReadBE32 (iseq + i * 4),
+                   prev = ReadBE32 (iseq + i * 4 - 4);
+
+    if ((w & 0x7F) != op_method || (prev & 0x7F) != op_lambda)
+      continue;
+
+    const uint32_t sym = (w >> 14) & 0x1FF;
+
+    if (sym >= syms.size ())
+      continue;
+
+    if      (syms [sym] == "sleep")    lambda_sleep = iseq + i * 4 - 4;
+    else if (syms [sym] == "WaitFunc") lambda_func  = iseq + i * 4 - 4;
+    else if (syms [sym] == "wait")     wait_irep    = static_cast <int> ((prev >> 9) & 0x3FFF);
+  }
+
+  if (wait_irep < 0 || wait_irep >= top.rlen || (lambda_sleep == nullptr && lambda_func == nullptr))
+    return 0;
+
+  // wait's own record: skip the top-level irep's children before it
+  script_irep_s wait;
+  uint8_t*      p = kids;
+
+  for (int i = 0; i < wait_irep && p != nullptr; ++i)
+    p = SkipScriptIrepTree (p, end);
+
+  const bool wait_found =
+    p != nullptr && ReadScriptIrep (p, end, &wait) != nullptr;
+
+  DWORD dwOld = 0;
+
+  if (! VirtualProtect (bin, size, PAGE_READWRITE, &dwOld))
+    return 0;
+
+  int patched = 0;
+
+  for (uint8_t* l : { lambda_sleep, lambda_func })
+  {
+    if (l == nullptr)
+      continue;
+
+    const uint32_t w = ReadBE32 (l);
+
+    WriteBE32 (l, (w & ~(0x3FFFu << 9)) | (static_cast <uint32_t> (wait_irep) << 9));
+    ++patched;
+  }
+
+  if (wait_found && lambda_sleep != nullptr)
+    *bare_sleep = PatchScriptBareSleep (wait.iseq, wait.ilen);
+
+  const uint16_t crc = ScriptCrc16 (bin + 0x0A, size - 0x0A);
+
+  bin [8] = static_cast <uint8_t> (crc >> 8);
+  bin [9] = static_cast <uint8_t> (crc);
+
+  VirtualProtect (bin, size, dwOld, &dwOld);
+
+  return patched;
+}
+
+void*
+ScriptReadIrep_Detour (void* mrb, uint8_t* bin)
+{
+  if (bin != nullptr && rate != nullptr && rate->enabled)
+  {
+    __try
+    {
+      bool bare_sleep = false;
+
+      if (const int n = PatchScriptFrameWaits (bin, &bare_sleep); n > 0)
+        SK_LOGi0 (L"Script library: %d frame wait(s) now wait by time; bare sleep %s",
+                  n, bare_sleep ? L"waits one frame" : L"NOT patched (unknown wait body)");
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+  }
+
+  return ScriptReadIrep_Original (mrb, bin);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script signals
+//
+//   Native code posts signals (e.g. END_ACHIEVEMENT when the Achievement Store
+//     closes) into a write list; once per frame the game swaps it with the read
+//       list and clears the old read list, so a signal can be read for one frame.
+//         wait_signal / wait_state / call_fiber poll with sleep, which waits 1/60 s
+//           by time (see PatchScriptFrameWaits), so above 60 FPS (and at ~60 FPS
+//             when a frame is a hair short) the poll skips frames and a signal
+//               that lands on a skipped frame is lost: the script waits forever.
+//
+//   * Signal history: the cleared read lists are kept in a ring of the game's own
+//       list objects for a few frames, and a script check (PuidCondition check?)
+//         of a signal that is not in the current read list also looks at the lists
+//           read after the frame the condition was made in, or after its last
+//             check.  So a script sees each signal once, as at 60 FPS.  Native
+//               readers only ever see the current read list, as before.
+//////////////////////////////////////////////////////////////////////////////
+using SignalListClear_pfn = void     (*)(uint8_t* list);
+using SignalCheck_pfn     = bool     (*)(uint8_t* cond);
+using SignalCondAlloc_pfn = uint8_t* (*)(void* mrb, size_t size);
+
+struct signal_hist_s
+{
+  uint8_t* list = nullptr;
+  uint64_t seq  = 0;        // Read-list sequence number it had (0 = never read)
+};
+
+struct
+{
+  uint8_t*             store       = nullptr; // CRITICAL_SECTION, then write list* (+28h), read list* (+30h)
+  SignalListClear_pfn  clear       = nullptr;
+  SignalCheck_pfn      check       = nullptr;
+  SignalCondAlloc_pfn  cond_alloc  = nullptr;
+
+  static constexpr int ring_size   = 8;       // 8 frames: 1/60 s at up to 480 FPS
+  signal_hist_s        ring [ring_size];      // [0] = newest
+  uint64_t             read_seq    = 1;       // Of the current read list
+
+  // Script condition -> read_seq it has seen up to (when it was made, then its
+  //   last check).  Conditions are mruby data; the memory is reused, so making
+  //     one always resets its entry.
+  std::unordered_map <uintptr_t, uint64_t>
+                       seen;
+  bool                 ready       = false;
+} signals;
+
+uint8_t*& SignalWriteList (void) { return *reinterpret_cast <uint8_t **> (signals.store + 0x28); }
+uint8_t*& SignalReadList  (void) { return *reinterpret_cast <uint8_t **> (signals.store + 0x30); }
+
+void TriggerLatchScan (uint8_t* list, uint64_t seq); // Script event triggers, below
+
+void
+SignalPruneSeen (uint64_t now)
+{
+  if (signals.seen.size () > 4096)
+  {
+    std::erase_if (signals.seen, [now](const auto& kv) { return kv.second + 600 < now; });
+  }
+}
+
+// Replaces the call that clears the old read list after the swap (store locked).
+//   'list' (the new write list) goes into the history; the oldest history list is
+//     cleared and becomes the write list instead.
+void
+SignalListRotate (uint8_t* list)
+{
+  if ( (! signals.ready) || rate == nullptr || (! rate->enabled) ||
+       list != SignalWriteList () )
+  {
+    signals.clear (list);
+
+    if (signals.ready)
+      ++signals.read_seq;
+
+    return;
+  }
+
+  // 'list' was the read list of frame read_seq
+  TriggerLatchScan (list, signals.read_seq);
+
+  auto& ring    = signals.ring;
+  auto  recycle = ring [signals.ring_size - 1];
+
+  for (int i = signals.ring_size - 1; i > 0; --i)
+    ring [i] = ring [i - 1];
+
+  ring [0] = { list, signals.read_seq };
+
+  signals.clear (recycle.list);
+  SignalWriteList () = recycle.list;
+
+  ++signals.read_seq;
+}
+
+// Replaces the allocation in the script condition constructor (PuidCondition#initialize)
+uint8_t*
+SignalCondAlloc_Detour (void* mrb, size_t size)
+{
+  uint8_t* dst = signals.cond_alloc (mrb, size);
+
+  if (signals.ready && dst != nullptr)
+  {
+    auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+    EnterCriticalSection (cs);
+
+    signals.seen [reinterpret_cast <uintptr_t> (dst)] = signals.read_seq;
+    SignalPruneSeen (signals.read_seq);
+
+    LeaveCriticalSection (cs);
+  }
+
+  return dst;
+}
+
+// Replaces check?'s call of the condition test
+bool
+SignalCheck_Detour (uint8_t* cond)
+{
+  bool hit = signals.check (cond);
+
+  if ( cond == nullptr || (! signals.ready) || rate == nullptr || (! rate->enabled) )
+    return hit;
+
+  const uint32_t kind = *reinterpret_cast <uint32_t *> (cond);
+
+  if (kind != 1 && kind != 3) // Signal and signal-once conditions
+    return hit;
+
+  auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+  EnterCriticalSection (cs);
+
+  const uint64_t now  = signals.read_seq;
+  auto           seen = signals.seen.find (reinterpret_cast <uintptr_t> (cond));
+
+  // Lists read after the one it saw last; nothing for a condition not made by a script
+  if (! hit && seen != signals.seen.end () && seen->second < now)
+  {
+    const uint64_t from = seen->second;
+    uint8_t*       read = SignalReadList ();
+
+    for (auto& h : signals.ring)
+    {
+      if (h.list == nullptr || h.seq <= from || h.seq >= now)
+        continue;
+
+      SignalReadList () = h.list;
+      hit               = signals.check (cond);
+      SignalReadList () = read;
+
+      if (hit)
+        break;
+    }
+  }
+
+  if (seen != signals.seen.end ())
+    seen->second = now;
+
+  LeaveCriticalSection (cs);
+
+  return hit;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script event triggers
+//
+//   event_trigger ('global_stg_continue/a0', 'global', 'stg_continue') makes a
+//     trigger object (0x1A8 bytes) in the script manager.  Each frame the manager
+//       tests a trigger's signal only while the trigger is idle: its own handler
+//         fiber (+190h) is not running and it is not done (+4).  The test looks at
+//           the current read list only, so a signal that is readable for its one
+//             frame while the handler is still busy, or while the scripts are not
+//               updated, is lost, and the script waits forever for it (Ending E:
+//                 no "Do you give up?" prompt after a death).
+//
+//   * Kept signals: as each frame's read list rotates out (SignalListRotate), every
+//       enabled trigger the game did not test in that frame is tested against it.
+//         A signal that newly appeared (it was not there the frame before, so a
+//           signal held over many frames does not run the handler twice) is kept
+//             until the trigger is idle again; the game's test then reports it and
+//               the handler starts as it would have.  Kept signals expire after 30 s.
+//////////////////////////////////////////////////////////////////////////////
+using TriggerSignalTest_pfn = bool  (*)(uint8_t* store, uint8_t* key, uint8_t* cond);
+
+struct trigger_state_s
+{
+  uint64_t seen_seq    = 0;     // Last scan that found the trigger
+  uint64_t checked_seq = 0;     // Last frame the game tested its signal
+  uint64_t fiber       = 0;     // Handler fiber (+190h) at the last scan
+  uint64_t kept_ms     = 0;     // When a signal was kept (0 = none)
+  bool     present     = false; // Its signal was in the last scanned list
+};
+
+struct
+{
+  TriggerSignalTest_pfn test     = nullptr;
+  uint8_t**             managers = nullptr;  // First script manager; next at +21A8h
+  std::unordered_map <uintptr_t, trigger_state_s>
+                        state;
+  bool                  ready    = false;
+} triggers;
+
+constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
+                    ScriptMgrTriggers = 0x20,    // Trigger object* array, count at +28h
+                    TriggerDone       = 0x04,
+                    TriggerKey        = 0x08,
+                    TriggerCond       = 0x18,
+                    TriggerOwner      = 0x38,    // Name (char*) at +28h
+                    TriggerFiber      = 0x190,
+                    TriggerSenders    = 0x1A0;   // Optional list: data +8h, count +10h, 18h each
+
+const char*
+TriggerName (const uint8_t* t)
+{
+  __try
+  {
+    auto* owner = *reinterpret_cast <uint8_t * const *> (t + TriggerOwner);
+    auto* name  = owner != nullptr ? *reinterpret_cast <const char **> (owner + 0x28) : nullptr;
+
+    if (name != nullptr && name [0] != '\0')
+      return name;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  return "(unnamed)";
+}
+
+// The game's test of a trigger's signal, against one list (store locked)
+bool
+TriggerTestList (uint8_t* t, uint8_t* list)
+{
+  uint8_t*  read    = SignalReadList ();
+  uint8_t*  cond    = t + TriggerCond;
+  auto*     senders = *reinterpret_cast <uint8_t **> (t + TriggerSenders);
+  bool      hit     = false;
+
+  SignalReadList () = list;
+
+  auto test = [&](uint8_t* key)
+  {
+    return *reinterpret_cast <void **> (key) != nullptr &&
+           triggers.test (signals.store, key, cond);
+  };
+
+  if (senders == nullptr)
+    hit = test (t + TriggerKey);
+  else
+  {
+    auto*        data  = *reinterpret_cast <uint8_t **> (senders + 0x08);
+    const size_t count = *reinterpret_cast <size_t   *> (senders + 0x10);
+
+    for (size_t i = 0; i < count && ! hit; ++i)
+      hit = test (data + i * 0x18);
+  }
+
+  SignalReadList () = read;
+
+  return hit;
+}
+
+// From SignalListRotate (store locked): 'list' was the read list of frame 'seq'
+void
+TriggerLatchScan (uint8_t* list, uint64_t seq)
+{
+  if ((! triggers.ready) || triggers.managers == nullptr)
+    return;
+
+  const uint64_t now_ms = GetTickCount64 ();
+  int            guard  = 0;
+
+  for ( uint8_t* mgr = *triggers.managers;
+                 mgr != nullptr && guard < 64;
+                 mgr = *reinterpret_cast <uint8_t **> (mgr + ScriptMgrNext), ++guard )
+  {
+    auto*        objs  = *reinterpret_cast <uint8_t ***> (mgr + ScriptMgrTriggers);
+    const size_t count = *reinterpret_cast <size_t    *> (mgr + ScriptMgrTriggers + 8);
+
+    for (size_t i = 0; objs != nullptr && i < count; ++i)
+    {
+      uint8_t* t = objs [i];
+
+      if (t == nullptr)
+        continue;
+
+      auto&          s     = triggers.state [reinterpret_cast <uintptr_t> (t)];
+      const bool     known = s.seen_seq != 0;
+      const uint64_t fiber = *reinterpret_cast <uint64_t *> (t + TriggerFiber);
+      const bool     busy  = fiber != 0 || *reinterpret_cast <uint32_t *> (t + TriggerFiber + 8) != 0;
+
+      s.seen_seq = seq;
+
+      // A new handler fiber: the handler started (and used any kept signal)
+      if (known && fiber != 0 && fiber != s.fiber)
+      {
+        if (s.kept_ms != 0)
+          SK_LOGi0 (L"Script event %hs: handler started (kept signal)", TriggerName (t));
+
+        s.kept_ms = 0;
+      }
+
+      s.fiber = fiber;
+
+      if (s.kept_ms != 0 && now_ms - s.kept_ms > 30000)
+      {
+        SK_LOGi0 (L"Script event %hs: kept signal expired", TriggerName (t));
+        s.kept_ms = 0;
+      }
+
+      // Signal triggers only, as in the game's test
+      if ( *reinterpret_cast <uint32_t *> (t)               == 0 ||
+           t [TriggerDone]                                  != 0 ||
+           *reinterpret_cast <uint32_t *> (t + TriggerCond) == 0x7F9000CF )
+      {
+        s.present = false;
+        continue;
+      }
+
+      const bool present = TriggerTestList (t, list);
+      const bool rising  = present && (! s.present);
+
+      s.present = present;
+
+      if (rising && known && s.checked_seq != seq && s.kept_ms == 0)
+      {
+        s.kept_ms = now_ms | 1;
+
+        SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
+                     busy ? L"its handler is still running" : L"not tested that frame" );
+      }
+    }
+  }
+
+  // Forget triggers that are gone
+  std::erase_if (triggers.state, [seq](const auto& kv) { return kv.second.seen_seq != seq; });
+}
+
+// Replaces the trigger update's call of the signal test
+bool
+TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
+{
+  bool hit = triggers.test (store, key, cond);
+
+  if ( (! triggers.ready) || rate == nullptr || (! rate->enabled) || cond == nullptr )
+    return hit;
+
+  auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+  EnterCriticalSection (cs);
+
+  auto it = triggers.state.find (reinterpret_cast <uintptr_t> (cond - TriggerCond));
+
+  if (it != triggers.state.end ())
+  {
+    it->second.checked_seq = signals.read_seq;
+
+    if ((! hit) && it->second.kept_ms != 0)
+      hit = true;
+  }
+
+  LeaveCriticalSection (cs);
+
+  return hit;
+}
+
+void
+InstallRateFixes (void)
+{
+  if (site_frametime.addr == nullptr)
+  {
+    SK_LOGi0 (L"Frame-rate fixes: the frame time getter was not found");
+    return;
+  }
+
+  uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
+  uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
+
+  auto* mem =
+    AllocNear (reinterpret_cast <uintptr_t> (site_frametime.addr), 8192);
+
+  if (mem == nullptr)
+  {
+    SK_LOGi0 (L"Frame-rate fixes: could not allocate memory near the executable!");
+    return;
+  }
+
+  rate = reinterpret_cast <rate_data_s *> (mem);
+  *rate = { };
+
+  rate->step     = 1.0f;
+  rate->step256  = 256;
+  rate->step_q16 = 65536;
+  rate->lcg      = static_cast <uint32_t> (SK_QueryPerf ().QuadPart);
+  rate->one      = 1.0f;
+  rate->x256     = 256.0f;
+  rate->x65536   = 65536.0f;
+  rate->x60      = 60.0f;
+  rate->step_min = 0.01f;
+  rate->step_max = 4.0f;
+  rate->enabled  = rate_wanted ? 1 : 0;
+
+  emitter_s e;
+            e.p = mem + 64;
+
+  rate_step_fn = BuildRateStep (e, timer, getter);
+
+  // A group's jumps, written once all of its stubs are built
+  struct jump_s { uint8_t* site; uint8_t* stub; size_t len; };
+  std::vector <jump_s> jumps;
+
+  auto finish = [&](rate_group_s& group, bool ok)
+  {
+    ++rate_total;
+
+    if (ok)
+    {
+      for (auto& j : jumps)
+        WriteJump (j.site, j.stub, j.len);
+
+      group.installed = true;
+      ++rate_groups;
+    }
+
+    SK_LOGi0 (L"Frame-rate fix %-44hs: %hs", group.name, ok ? "installed" : "not found");
+    jumps.clear ();
+  };
+
+  auto all = [](std::initializer_list <const std::vector <uint8_t *>*> lists)
+  {
+    for (auto* l : lists) if (l->empty ()) return false;
+    return true;
+  };
+
+  // Hacking minigame.  The ship and enemies move pos += direction x speed every frame,
+  //   speed per frame at +128D8 (ship) / +36AC (enemies, 11 copies of the move by behaviour,
+  //     plus a route follow where the new speed is still in xmm2); moving walls turn 3
+  //       degrees per frame around their center; enemy fire waits a cooldown that counts
+  //         down by 1.0 per frame (+D4C, four copies of the AI step).
+  {
+    auto ship1  = FindAll ("Hacking ship move",         "F3 0F 10 97 D8 28 01 00 48 8D 54 24 70 48 8D 4D A0", 0);
+    auto ship2  = FindAll ("Hacking ship move (alt.)",  "F3 0F 10 97 D8 28 01 00 48 8D 55 80 48 8D 4D A0", 0);
+    auto enemy1 = FindAll ("Hacking enemy move (rdi)",  "F3 0F 10 97 AC 36 00 00 48 8D", 0, 9);
+    auto enemy2 = FindAll ("Hacking enemy move (rbx)",  "F3 0F 10 93 AC 36 00 00 48 8D", 0, 2);
+    auto route  = FindAll ("Hacking enemy route",       "F3 0F 11 93 AC 36 00 00 F3 0F 10 9B E0 36 00 00", 8);
+    auto wall   = FindAll ("Hacking wall turn",         "48 8D 57 50 48 8D 4D B0 E8 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 B0 48 8D 4D B0 E8", 13);
+    auto shot   = FindAll ("Hacking enemy fire",        "F3 0F 10 83 4C 0D 00 00 0F 2F C6 76 ?? F3 0F 5C 05", 13, 4);
+
+    bool ok = all ({ &ship1, &ship2, &enemy1, &enemy2, &route, &wall, &shot });
+
+    for (auto* s : shot) ok = ok && ReadRipFloat (s, 4, 8) == 1.0f;
+
+    if (ok)
+    {
+      for (auto* s : ship1)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : ship2)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : enemy1) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : enemy2) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : route)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 }); // movss xmm3,[rbx+36E0h] | xmm2 (speed) *= step
+      for (auto* s : wall)   jumps.push_back ({ s, BuildRateRipScale  (e, s,    2), 8 });
+      for (auto* s : shot)   jumps.push_back ({ s, BuildRateAddStep   (e, s, 0, 8, 0, true), 8 });
+    }
+
+    finish (rate_hacking, ok);
+  }
+
+  // Player ship (Pl0000 in its flight form, the Ending E credits shooter): the same
+  //   pos += direction x speed every frame as the hacking ship, speed at +128D8, in a
+  //     function of its own (the hacking ship's signatures differ in one byte).
+  {
+    auto move = FindAll ("Player ship move", "F3 0F 10 97 D8 28 01 00 48 8D 54 24 70 48 8D 4D 80", 0);
+
+    const bool ok = all ({ &move });
+
+    if (ok)
+      jumps.push_back ({ move [0], BuildRateLoadScale (e, move [0], 8, 2), 8 });
+
+    finish (rate_plship, ok);
+  }
+
+  // Ship push (knockback; hacking ship and Ending E ship): while strength [+12A60] > 0.01,
+  //   pos += normalize (dir [+12A50]) x strength, then strength *= 0.9, both every frame.
+  //     Move by strength x step, and decay so the total push distance stays the same.
+  {
+    auto push  = FindAll ("Ship push move",  "F3 0F 10 93 60 2A 01 00 48 8D 54 24 20 48 8D 4C 24 30", 0);
+    auto decay = FindAll ("Ship push decay", "F3 0F 10 83 60 2A 01 00 0F 5A C0 F2 0F 59 05", 0xB);
+
+    const bool ok = all ({ &push, &decay });
+
+    if (ok)
+    {
+      jumps.push_back ({ push  [0], BuildRateLoadScale   (e, push  [0], 8, 2), 8 });
+      jumps.push_back ({ decay [0], BuildRateDecayDouble (e, decay [0]),       8 });
+    }
+
+    finish (rate_shippush, ok);
+  }
+
+  // Water surfaces: UV offsets += numerator / period (in frames) every frame, 8 in one block
+  //   and 10 in another (prologue ocean); the period loads are divided by the step instead.
+  {
+    auto period = FindAll ("Water UV period", "F3 0F 10 8E ?? 01 00 00 41 0F 2E C9", 0, 18);
+
+    const bool ok = all ({ &period });
+
+    if (ok)
+      for (auto* s : period) jumps.push_back ({ s, BuildRateLoadDivide (e, s, 8, 1), 8 });
+
+    finish (rate_water, ok);
+  }
+
+  // Et0005 (flyers high in the sky): turn rate += accel, heading += turn rate, orbit rotated by
+  //   the turn rate and its center += drift every frame, and two random maneuver rolls per frame.
+  {
+    auto turn    = FindAll ("Et0005 turn accel",   "F3 0F 10 8F 60 08 00 00 F3 0F 58 8F 6C 08 00 00 0F 28 C1", 8);
+    auto drift   = FindAll ("Et0005 center drift", "48 8D 97 50 08 00 00 48 8D 8F 50 08 00 00 E8 ?? ?? ?? ?? F3 0F 10 8F 40 08 00 00", 14);
+    auto roll1   = FindAll ("Et0005 roll (trunc)", "F3 0F 5C C1 F3 0F 2C C0 85 C0 75 27 83 BF 90 05 00 00 03", 4);
+    // call rand (Steam), or call [rand] imported from the C runtime (Microsoft Store)
+    auto roll2   = FindAll ("Et0005 roll (rand)",  "E9 08 01 00 00 E8 ?? ?? ?? ?? 44 8B C0 B8 1F 85 EB 51", 5);
+    if (roll2.empty ())
+         roll2   = FindAll ("Et0005 roll (rand, imported)", "E9 09 01 00 00 FF 15 ?? ?? ?? ?? 44 8B C0 B8 1F 85 EB 51", 5);
+    auto heading = FindAll ("Et0005 heading",      "F3 0F 58 87 64 08 00 00 E8", 0);
+    auto orbit   = FindAll ("Et0005 orbit angle",  "F3 0F 10 97 60 08 00 00 48 8D 97 90 08 00 00", 0);
+
+    bool ok = all ({ &turn, &drift, &roll1, &roll2, &heading, &orbit });
+
+    // The drift's call must be the plain vec4 add: movups xmm0,[rdx] | addps xmm0,[r8] | movups [rcx],xmm0 | ret
+    static constexpr uint8_t vec_add [] = { 0x0F, 0x10, 0x02, 0x41, 0x0F, 0x58, 0x00, 0x0F, 0x11, 0x01, 0xC3 };
+    ok = ok && memcmp (DecodeRipTarget (drift [0], 1, 5), vec_add, sizeof (vec_add)) == 0;
+
+    if (ok)
+    {
+      jumps.push_back ({ turn    [0], BuildRateAddScaledMem (e, turn    [0]),       8 });
+      jumps.push_back ({ drift   [0], BuildRateVecAdd       (e, drift   [0]),       5 });
+      jumps.push_back ({ roll1   [0], BuildRateGateTest     (e, roll1   [0]),       6 });
+      jumps.push_back ({ roll2   [0], BuildRateGateCall     (e, roll2   [0]),
+                                      roll2 [0][0] == 0xFF ? 6u : 5u });
+      jumps.push_back ({ heading [0], BuildRateScaleThenAdd (e, heading [0], 8, 0), 8 });
+      jumps.push_back ({ orbit   [0], BuildRateLoadScale    (e, orbit   [0], 8, 2), 8 });
+    }
+
+    finish (rate_flyers, ok);
+  }
+
+  // Lighting / environment crossfade: a counter += 1.0 (xmm1) every frame, blend = counter / frames
+  {
+    auto fade = FindAll ("Lighting crossfade", "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 9B E8 43 00 00 F3 0F 58 C1", 8);
+
+    const bool ok = all ({ &fade }) && ReadRipFloat (fade [0] - 8, 4, 8) == 1.0f;
+
+    if (ok) // movss xmm3,[rbx+43E8h] | addss xmm0,step (was xmm1 = 1.0)
+      jumps.push_back ({ fade [0], BuildRateAddStep (e, fade [0], 8, 12, 0, false), 12 });
+
+    finish (rate_crossfade, ok);
+  }
+
+  // Em0030 (small shoot 'em up flyers): side speed eases by 0.1 (xmm12) per frame, and the
+  //   local offset += axis x speed every frame.
+  {
+    auto ease  = FindAll ("Em0030 speed ease", "F3 0F 59 8F E8 AF 02 00 F3 0F 5C C8 F3 41 0F 59 CC F3 0F 58 C8", 12, 2);
+    auto speed = FindAll ("Em0030 side move",  "E8 ?? ?? ?? ?? F3 0F 10 97 E4 AF 02 00 48 8D 54 24 30", 5);
+
+    const bool ok = all ({ &ease, &speed });
+
+    if (ok)
+    {
+      for (auto* s : ease)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 5, 1), 5 }); // mulss xmm1,xmm12 | * step
+      for (auto* s : speed) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+    }
+
+    finish (rate_shmup, ok);
+  }
+
+  // Shoot 'em up flyer routes: the route speed (+275C0) eases by 0.1 per frame in three
+  //   movement modes, and the base position steps direction x speed every frame (4 places).
+  {
+    auto easeA = FindAll ("Route speed ease (B, C)", "F3 0F 5C C1 F3 41 0F 59 C2 F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C1 F3 0F 11 87 C0 75 02 00", 9, 2);
+    auto easeB = FindAll ("Route speed ease (A)",    "49 8D 4F 48 F3 41 0F 59 CE F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8", 9);
+    auto step1 = FindAll ("Route step (B, C)",       "F3 0F 11 87 C0 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00", 13, 2);
+    auto step2 = FindAll ("Route step (A, trial)",   "48 8D 4D ?? E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00 48 8D 55 ?? F3 0F 10 B7", 9);
+                                               // (lea's stack offsets differ in NieRAutomataCompat.exe)
+    auto step3 = FindAll ("Route step (A)",          "F3 0F 11 B7 C8 75 02 00 F3 0F 10 97 C0 75 02 00", 8);
+
+    const bool ok = all ({ &easeA, &easeB, &step1, &step2, &step3 });
+
+    if (ok)
+    {
+      for (auto* s : easeA) jumps.push_back ({ s, BuildRateRipScale  (e, s,    0), 8 });
+      for (auto* s : easeB) jumps.push_back ({ s, BuildRateRipScale  (e, s,    1), 8 });
+      for (auto* s : step1) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : step2) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : step3) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+    }
+
+    finish (rate_route, ok);
+  }
+
+  // hap ShootingLaserAction: beam lengths += speed every frame, and its ready / loop / interval
+  //   countdowns count frames.  The countdowns are kept x 256 and count down by step x 256.
+  //   (Not seen running in game: the prologue's laser is the state machine below.)
+  {
+    auto grow1 = FindAll ("Laser action length (thin)", "4C 8D 47 10 48 8D 4D F7 F3 0F 58 47 3C", 8);
+    auto grow2 = FindAll ("Laser action length (main)", "4C 8D 47 10 48 8D 4D F7 0F 29 B4 24 80 00 00 00 F3 0F 58 47 40", 16);
+    auto load  = FindAll ("Laser action countdowns",    "E8 ?? ?? ?? ?? 8B 47 ?? FF 47 44 89 47 50 89 77", 5, 2);
+    auto ival  = FindAll ("Laser action interval",      "41 89 7F 4C 41 8B 85 B8 00 00 00 41 FF 8D D4 00 00 00", 4);
+    auto dec1  = FindAll ("Laser action countdown 1",   "E8 ?? ?? ?? ?? FF 4F 50 83 7F 50 00 0F 8F", 5);
+    auto dec2  = FindAll ("Laser action countdown 2",   "E8 ?? ?? ?? ?? FF 4F 50 39 77 50 7F 03", 5);
+    auto dec3  = FindAll ("Laser action interval dec",  "85 C0 7E 0E FF C8 41 89 85 D0 00 00 00 E9", 4);
+
+    const bool ok = all ({ &grow1, &grow2, &load, &ival, &dec1, &dec2, &dec3 });
+
+    if (ok)
+    {
+      jumps.push_back ({ grow1 [0], BuildRateScaleThenAdd (e, grow1 [0], 5, 0), 5 });
+      jumps.push_back ({ grow2 [0], BuildRateScaleThenAdd (e, grow2 [0], 5, 0), 5 });
+      for (auto* s : load) // mov eax,[rdi+48h / 4Ch] | inc [rdi+44h] | mov [rdi+50h],eax
+        jumps.push_back ({ s,       BuildRateLoadX256     (e, s, 3, 9), 9 });
+      jumps.push_back ({ ival [0],  BuildRateLoadX256     (e, ival [0], 7, 7), 7 });
+      jumps.push_back ({ dec1 [0],  BuildRateSubMem       (e, dec1 [0], 3, 7), 7 });
+      jumps.push_back ({ dec2 [0],  BuildRateSubMem       (e, dec2 [0], 3, 6), 6 });
+      jumps.push_back ({ dec3 [0],  BuildRateSubEax       (e, dec3 [0],    9), 9 });
+    }
+
+    finish (rate_laser, ok);
+  }
+
+  // The prologue's laser (its owner's state machine, state at +674h): beam length += 10.0 every
+  //   frame (damage starts past a length), and countdowns of 90, 120 and 300 frames (+1A94h).
+  //   Same treatment: the start values x 256, counted down by step x 256.
+  {
+    auto set90  = FindAll ("Laser beam ready time", "89 B7 74 1A 00 00 C7 87 94 1A 00 00 5A 00 00 00", 12);
+    auto set120 = FindAll ("Laser beam fire time",  "89 B7 74 1A 00 00 C7 87 94 1A 00 00 78 00 00 00", 12);
+    auto set300 = FindAll ("Laser beam end time",   "FF 87 74 06 00 00 C7 87 94 1A 00 00 2C 01 00 00", 12);
+    auto dec1   = FindAll ("Laser beam countdown 1", "FF 8F 94 1A 00 00 83 BF 94 1A 00 00 00 0F 8F", 0);
+    auto dec2   = FindAll ("Laser beam countdown 2", "FF 8F 94 1A 00 00 39 B7 94 1A 00 00", 0);
+    auto grow   = FindAll ("Laser beam length",      "F3 0F 10 87 74 1A 00 00 48 8D 4D ?? F3 0F 58 05 ?? ?? ?? ?? 0F 28 DF", 12, 2);
+
+    const bool ok = all ({ &set90, &set120, &set300, &dec1, &dec2, &grow });
+
+    if (ok)
+    {
+      jumps.push_back ({ dec1 [0], BuildRateSubMem (e, dec1 [0], 6, 13), 13 });
+      jumps.push_back ({ dec2 [0], BuildRateSubMem (e, dec2 [0], 6, 12), 12 });
+      for (auto* s : grow)
+        jumps.push_back ({ s,      BuildRateAddScaledRip (e, s), 8 });
+
+      for (auto* s : { set90 [0], set120 [0], set300 [0] })
+      {
+        int32_t frames = 0;
+        memcpy (&frames, s, 4);
+        frames *= 256;
+        WriteCode (s, &frames, 4);
+      }
+    }
+
+    finish (rate_beam, ok);
+  }
+
+  // Shoot 'em up camera sway (hap CameraShooting): phase += waveXSpd every frame
+  {
+    auto sway = FindAll ("Camera sway phase", "F3 0F 10 87 9C 6B 01 00 F3 0F 58 87 B8 6B 01 00", 0);
+
+    const bool ok = all ({ &sway });
+
+    if (ok)
+      jumps.push_back ({ sway [0], BuildRateLoadScale (e, sway [0], 8, 0), 8 });
+
+    finish (rate_sway, ok);
+  }
+
+  // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
+  //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
+  //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
+  {
+    auto jump  = FindAll ("stopFrame countdown (jump, press area)", "E8 ?? ?? ?? ?? 29 83 14 01 00 00", 0, 2);
+    auto tele  = FindAll ("stopFrame countdown (teleport)",         "E8 ?? ?? ?? ?? 44 8B 87 B4 00 00 00 44 2B C0", 0);
+
+    bool ok = all ({ &jump, &tele });
+
+    if (ok)
+    {
+      // All three must call the same int (step + 0.99) routine
+      uint8_t* frames = DecodeRipTarget (tele [0], 1, 5);
+
+      for (auto* s : jump)
+        ok &= DecodeRipTarget (s, 1, 5) == frames;
+
+      ok &= memcmp (frames + 0x10, "\xF3\x0F\x58\x05", 4) == 0 && ReadRipFloat (frames + 0x10, 4, 8) == 0.99f;
+
+      if (! ok)
+        SK_LOGi0 (L"Signature stopFrame countdown: unexpected call target");
+    }
+
+    if (ok)
+    {
+      int i = 0;
+
+      for (auto* s : { jump [0], jump [1], tele [0] })
+      {
+        uint8_t* fn   = BuildRateWholeFrames (e, &rate->stop_acc [i++]);
+        int32_t  rel  = static_cast <int32_t> (fn - (s + 5));
+        WriteCode (s + 1, &rel, 4);
+      }
+    }
+
+    finish (rate_stop, ok);
+  }
+
+  // Scripted camera blends (exe+73b9a0): the eye, target, fov and roll move
+  //   cur += (target - cur) x t every frame, t a constant chase factor (0.05, the
+  //     camera's own, or hap normalInterRate) clamped where its paths meet, or
+  //       (1 - remaining / total) x 0.1 during a timed blend (four copies).  Each t is
+  //         made 1 - (1 - t)^step, which moves as far per second at any frame rate.
+  //   The clamp also corrects xmm9, the camera's +7F4 rate that some modes use as is.
+  //   Where a factor is mixed with others (+210, +22C, +230 per-mode rates over a timed
+  //     blend) the game's own factor is recovered (1 / step), mixed, and the mix corrected.
+  //       A floor (+508) is corrected before the max; the +694 lag filter's own rate is a
+  //         chase factor too, and the factor it keeps for the next frame (+698) stays raw.
+  {
+    auto clamp  = FindAll ("Camera chase clamp",        "4C 89 B4 24 D8 00 00 00 F3 41 0F 5D F8 44 39 A6 40 07 00 00", 8);
+    auto blend1 = FindAll ("Camera chase blend (main)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 48 8D 96 40 01 00 00", 5);
+    auto blend2 = FindAll ("Camera chase blend (rate)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 41 0F 28 F9", 5);
+    auto blend3 = FindAll ("Camera chase blend (alt.)", "F3 0F 5C F8 F3 0F 59 3D ?? ?? ?? ?? F3 0F 10 8E 30 07 00 00", 4, 2);
+    auto lag    = FindAll ("Camera chase lag filter",   "F3 0F 5C F8 F3 0F 59 BE 94 06 00 00 F3 0F 58 F8", 4);
+    auto keep   = FindAll ("Camera chase lag keep",     "F3 44 0F 11 8E 98 06 00 00 E9", 0);
+    auto floor  = FindAll ("Camera chase floor",        "F3 44 0F 10 8E 08 05 00 00 F3 44 0F 5F CF", 0, 2);
+    auto mix1   = FindAll ("Camera chase mix",          "F3 44 0F 59 8E 10 02 00 00 F3 0F 59 C7 F3 44 0F 58 C8", 9);
+    auto mix2   = FindAll ("Camera chase mix (3 rates)","4C 8D 86 10 01 00 00 48 8D 4D E7 F3 44 0F 59 C7 0F 28 F3", 11);
+    auto mix3   = FindAll ("Camera chase mix sums",     "F3 41 0F 58 D0 F3 41 0F 58 D8 F3 41 0F 58 F0 F3 0F 59 CA", 0);
+
+    bool ok = all ({ &clamp, &blend1, &blend2, &blend3, &lag, &keep, &floor, &mix1, &mix2, &mix3 });
+
+    if (ok)
+    {
+      ok = ReadRipFloat (blend1 [0], 5, 9) == 0.1f && ReadRipFloat (blend2 [0], 5, 9) == 0.1f &&
+           ReadRipFloat (blend3 [0], 4, 8) == 0.1f && ReadRipFloat (blend3 [1], 4, 8) == 0.1f;
+
+      if (! ok)
+        SK_LOGi0 (L"Signature Camera chase blend: unexpected factor");
+    }
+
+    if (ok)
+    {
+      uint8_t* chase   = BuildRateChase (e);
+      uint8_t* unchase = BuildRateChase (e, true);
+
+      jumps.push_back ({ clamp  [0], BuildRateChaseAfter (e, chase, clamp [0], 5, { 7, 9 }), 5 });
+      jumps.push_back ({ blend1 [0], BuildRateChaseMul   (e, chase, blend1 [0], 9, 9), 9 });
+      jumps.push_back ({ blend2 [0], BuildRateChaseMul   (e, chase, blend2 [0], 9, 9), 9 });
+      for (auto* s : blend3)
+        jumps.push_back ({ s,        BuildRateChaseMul   (e, chase, s, 8, 7), 8 });
+      jumps.push_back ({ lag    [0], BuildRateChaseLag   (e, chase,   lag  [0]), 8 });
+      jumps.push_back ({ keep   [0], BuildRateChaseKeep  (e, unchase, keep [0]), 9 });
+      for (auto* s : floor)
+        jumps.push_back ({ s,        BuildRateChaseAfter (e, chase, s, 9, { 9 }), 9 });
+      jumps.push_back ({ mix1   [0], BuildRateChaseMix   (e, chase, unchase, mix1 [0]), 9 });
+      jumps.push_back ({ mix2   [0], BuildRateChaseUnMul (e, unchase, mix2 [0]), 5 });
+      jumps.push_back ({ mix3   [0], BuildRateChaseAfter (e, chase, mix3 [0], 15, { 2, 3, 6 }), 15 });
+    }
+
+    finish (rate_chase, ok);
+  }
+
+  // hap RouteMove (hacking stages' moving damage walls): distance = direction x speed
+  //   per frame along the route (exe+382bf0 forward, 382d80 back)
+  {
+    auto move = FindAll ("RouteMove step", "F3 0F 10 93 D8 00 00 00 4C 8D 4B 48 F3 0F 59 93 D4 00 00 00 0F 57 C0", 12);
+
+    const bool ok = all ({ &move });
+
+    if (ok)
+      jumps.push_back ({ move [0], BuildRateLoadScale (e, move [0], 8, 2), 8 }); // mulss xmm2,[rbx+D4h] | * step
+
+    finish (rate_routemove, ok);
+  }
+
+  // Em0030 facing sway: angle (+2AF94) += rate x turn x 0.1 (xmm12) every frame.  Its
+  //   relative turn (exe+4fe750) already scales by the frame time itself.
+  {
+    auto sway = FindAll ("Em0030 facing sway", "F3 0F 59 CE F3 41 0F 59 CC F3 0F 11 8F 9C AF 02 00", 4);
+
+    const bool ok = all ({ &sway });
+
+    if (ok)
+      jumps.push_back ({ sway [0], BuildRateLoadScale (e, sway [0], 5, 1), 5 }); // mulss xmm1,xmm12 | * step
+
+    finish (rate_facing, ok);
+  }
+
+  // Rumble: each motor fades over n frames, counted down once per frame (exe+276f40).
+  //   The setter (exe+2782a0) converts n from 60 FPS frames to frames at the current rate.
+  {
+    auto set = FindAll ("Rumble duration", "8B 54 24 28 4C 8B C0 4D 03 C0 48 83 C0 04 48 03 C0 8D 4A 01", 0);
+
+    const bool ok = all ({ &set });
+
+    if (ok)
+      jumps.push_back ({ set [0], BuildRateFramesEdx (e, set [0], 4, 7), 7 }); // mov edx,[rsp+28h] | / step | mov r8,rax
+
+    finish (rate_rumble, ok);
+  }
+
+  // Script frame waits: hook mruby read_irep, see PatchScriptFrameWaits
+  {
+    auto read = FindAll ("Script read_irep", "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 80 00 00 00 33 FF 48 8B DA", 0);
+    auto crc  = FindAll ("Script CRC",       "48 83 C2 F6 E8 ?? ?? ?? ?? 0F B6 4B 08", 4);
+
+    bool ok = all ({ &read, &crc });
+
+    if (ok)
+    {
+      ScriptCrc16 = reinterpret_cast <ScriptCrc16_pfn> (DecodeRipTarget (crc [0], 1, 5));
+
+      ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Script Read",
+                                          read [0],
+                                          ScriptReadIrep_Detour,
+                 static_cast_p2p <void> (&ScriptReadIrep_Original) );
+
+      if (ok)
+        MH_QueueEnableHook (read [0]);
+    }
+
+    finish (rate_sleep, ok);
+  }
+
+  // Script signals: signal history, see SignalListRotate
+  {
+    auto clear  = FindAll ("Signal list clear",   "48 8B 4B 28 E8 ?? ?? ?? ?? 90 48 8B CB", 4);
+    auto store  = FindAll ("Signal store",        "4C 8D 47 18 48 8D 57 08 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E9", 8);
+    auto check  = FindAll ("Script check? test",
+      "49 8B 00 48 8B D9 48 8B 48 28 48 85 C9 75 1B 33 C0 89 44 24 28 89 44 24 20 48 8B C3 0F 10 44 24 20 0F 11 03 48 83 C4 30 5B C3 E8", 0x2A, 2);
+
+    bool ok = all ({ &clear, &store, &check });
+
+    uint8_t* check_site = nullptr;
+
+    if (ok)
+    {
+      signals.store     = DecodeRipTarget (store [0], 3, 7);
+      signals.clear     = reinterpret_cast <SignalListClear_pfn> (DecodeRipTarget (clear [0], 1, 5));
+
+      // Two copies of the check? method; the PuidCondition one calls the function
+      //   that holds the signal test found above
+      for (uint8_t* site : check)
+      {
+        uint8_t* fn = DecodeRipTarget (site, 1, 5);
+
+        if (fn < store [0] && store [0] - fn < 0x400)
+        {
+          check_site    = site;
+          signals.check = reinterpret_cast <SignalCheck_pfn> (fn);
+        }
+      }
+
+      ok = check_site != nullptr;
+    }
+
+    // Script condition objects: the constructor allocates the 0x40-byte condition,
+    //   zeroes it and sets it as the object's data
+    auto make = FindAll ("Script condition alloc",
+      "BA 40 00 00 00 48 8B CE E8 ?? ?? ?? ?? 48 8B F8 33 DB 89 18 48 89 58 08 89 58 10 "
+      "89 58 18 48 89 58 20 89 58 28 89 58 30 48 89 58 38 49 8B 04 24 48 8D 0D", 8);
+
+    ok = ok && all ({ &make });
+
+    if (ok)
+      signals.cond_alloc = reinterpret_cast <SignalCondAlloc_pfn> (DecodeRipTarget (make [0], 1, 5));
+
+    // Both lists must be the game's inline list type: data at +20h, 0xC00 entries
+    if (ok)
+    {
+      for (uint8_t* list : { SignalWriteList (), SignalReadList () })
+      {
+        ok = ok && list != nullptr &&
+             *reinterpret_cast <uint8_t **> (list + 0x08) == list + 0x20 &&
+             *reinterpret_cast <uint64_t *> (list + 0x18) == 0xC00;
+      }
+    }
+
+    // The history lists: copies of an empty list
+    constexpr size_t list_size = 0x20 + 0xC00 * 0x28 + 8;
+
+    if (ok)
+    {
+      const uint8_t* model = SignalWriteList ();
+
+      for (auto& h : signals.ring)
+      {
+        auto* list =
+          static_cast <uint8_t *> (VirtualAlloc (nullptr, list_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+        if (list == nullptr)
+        {
+          ok = false;
+          break;
+        }
+
+        memcpy (list,                     model,                     0x20);
+        memcpy (list + list_size - 8,     model + list_size - 8,     8);
+
+        *reinterpret_cast <uint8_t **> (list + 0x08) = list + 0x20;
+        *reinterpret_cast <uint64_t *> (list + 0x10) = 0;
+
+        h = { list, 0 };
+      }
+    }
+
+    if (ok)
+    {
+      // Calls into C++ through near jumps: jmp [rip+0] | dq target
+      auto thunk = [&](const void* target)
+      {
+        uint8_t* t = e.p;
+        e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+        memcpy (e.p, &target, 8);
+        e.p += 8;
+        return t;
+      };
+
+      std::vector <std::pair <uint8_t*, const void*>> calls =
+      {
+        { clear [0],      reinterpret_cast <const void *> (SignalListRotate)      },
+        { check_site,     reinterpret_cast <const void *> (SignalCheck_Detour)    },
+        { make [0],       reinterpret_cast <const void *> (SignalCondAlloc_Detour) }
+      };
+
+      for (auto [site, target] : calls)
+      {
+        const auto rel32 = static_cast <int32_t> (thunk (target) - (site + 5));
+        WriteCode (site + 1, &rel32, 4);
+      }
+
+      signals.ready = true;
+    }
+
+    finish (rate_signals, ok);
+  }
+
+  // Script event triggers: kept signals, see TriggerLatchScan
+  {
+    auto site = FindAll ("Trigger signal test",  "4C 8B C7 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 0F 10", 0);
+    auto head = FindAll ("Script manager list",  "4C 8B 2D ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ?? 4D 85 ED 0F 84",      0);
+    auto next = FindAll ("Script manager next",  "48 8B BF A8 21 00 00 E9",                                       0);
+    auto list = FindAll ("Script manager triggers", "48 8B 7B 20 4C 8B 43 28 4E 8D 0C C7",                         0);
+
+    bool ok = signals.ready && all ({ &site, &head, &next, &list });
+
+    // The test must be on the signal store found above
+    ok = ok && DecodeRipTarget (site [0] + 3, 3, 7) == signals.store;
+
+    if (ok)
+    {
+      uint8_t* call = site [0] + 10;
+
+      triggers.test     = reinterpret_cast <TriggerSignalTest_pfn> (DecodeRipTarget (call, 1, 5));
+      triggers.managers = reinterpret_cast <uint8_t **>            (DecodeRipTarget (head [0], 3, 7));
+
+      uint8_t* t = e.p;
+      e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+      const void* target = reinterpret_cast <const void *> (TriggerSignalTest_Detour);
+      memcpy (e.p, &target, 8);
+      e.p += 8;
+
+      const auto rel32 = static_cast <int32_t> (t - (call + 5));
+      WriteCode (call + 1, &rel32, 4);
+
+      triggers.ready = true;
+    }
+
+    finish (rate_triggers, ok);
+  }
+
+  // Menu list widgets (Items list and others): a scroll or highlight step runs while a
+  //   progress value goes up by 1.0 per frame to its length (5 for the list scroll).  At 60
+  //     FPS that is 83 ms, longer than the 50 ms key repeat, so held keys scrolled slower
+  //       than at 120 FPS.  movss xmm1,[progress] | movss xmm0,[length] | comiss | jae |
+  //         addss xmm1,xmm6 | jmp | movaps xmm1,xmm0 | add eax,-4 | movss [progress],xmm1
+  //  * The step ends once progress > length - 1.0 (two tests per widget update, 10 in all)
+  {
+    auto add = FindAll ("Menu list progress",
+      "F3 0F 10 ?? ?? ?? 00 00 F3 0F 10 ?? ?? ?? 00 00 0F 2F C8 73 06 F3 0F 58 CE EB 03 0F 28 C8 83 C0 FC F3 0F 11", 21, 5);
+
+    auto end = FindAll ("Menu list step end",
+      "F3 0F 10 ?? ?? ?? 00 00 F3 0F 5C C6 0F 2F ?? ?? ?? 00 00 77 ?? C7", 0, 10);
+
+    const bool ok = ui_frame_time != nullptr && all ({ &add, &end });
+
+    if (ok)
+    {
+      for (auto* p : add)
+        jumps.push_back ({ p, BuildRateMenuListAdd (e, p), 6 });
+      for (auto* p : end)
+        jumps.push_back ({ p, BuildRateMenuListEnd (e, p), 12 });
+    }
+
+    finish (rate_menulist, ok);
+  }
+
+  SK_ReleaseAssert (e.p < mem + 8192);
+
+  FlushInstructionCache (GetCurrentProcess (), mem, 8192);
+
+  SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs", rate_groups, rate_total, static_cast <size_t> (e.p - mem));
+}
+
+void InstallPatches (void);
+
+} // namespace
+
+
+void
+SK_FAR_Input_Init (void)
+{
+  if (initialized)
+    return;
+
+  initialized = true;
+
+  // Registers keys in FAR.ini, which nier.cpp writes right after this returns
+  LoadSettings ();
+
+  sse41 =
+    IsProcessorFeaturePresent (PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+
+  // The scans and patches take about half a second. This is called from SK_InitCore, which
+  //   only starts hooking DXGI after the plug-in is initialized, and the game does not wait:
+  //   it made its swap chain before IDXGIFactory::CreateSwapChain was hooked, so none of the
+  //   swap chain overrides (ALLOW_TEARING, flip model, buffer count...) were applied.
+  SK_Thread_CreateEx ([](LPVOID) -> DWORD
+  {
+    InstallPatches ();
+
+    SK_Thread_CloseSelf ();
+
+    return 0;
+  }, L"[SK] NieR:Automata Input Patches");
+}
+
+
+namespace
+{
+
+void
+InstallPatches (void)
+{
+  const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
+
+  const bool found_dodge   = FindSite (site_dodge) && DodgeJumpsAgree (site_dodge.addr);
+#if 0 // Self-Destruct is the game's "B-Mode" key
+  const bool found_suicide = FindSite (site_suicide);
+#endif
+  const bool found_mouse   = FindSite (site_mouse);
+  const bool found_turn    = FindSite (site_turn);
+                             FindSite (site_frametime); // Optional: frame-rate independent mouse
+                             FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
+  const bool found_camera  = FindSite (site_camera);
+  const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
+  const bool found_debug   = FindSite (site_debugmenu);
+  const bool found_pause   = FindSite (site_pausemenu);
+  const bool found_loading = FindSite (site_loadtype) && FindSite (site_loadwait) &&
+                             FindSite (site_uitime)   && FindSite (site_loadflag);
+
+  if (FindSite (site_toolmode))
+  {
+    tool_mode_flag =
+      reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_toolmode.addr, 2, 10));
+  }
+
+  const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
+  const bool found_taunt   = FindSite (site_taunt);
+  const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
+  const bool found_mmbrun  = FindSite (site_mmbrun);
+  const bool found_cursor  = FindSite (site_cursor);
+
+  if (found_cursor)
+  {
+    cursor_store [0] = site_cursor.addr + 0x0B;
+    cursor_store [1] = site_cursor.addr + 0x34;
+
+    for (int i = 0; i < 2; ++i)
+    {
+      memcpy (cursor_orig [i], cursor_store [i], 8);
+      cursor_frac [i] = reinterpret_cast <float *> (DecodeRipTarget (cursor_store [i], 4, 8));
+    }
+
+    has_cursor = true;
+  }
+
+  const bool found_lockpos = FindSite (site_lockpos);
+  const bool found_input  = FindSite (site_input);
+  const bool found_keytbl  = FindSite (site_keytbl);
+  const bool found_keyupd  = FindSite (site_keyupd);
+  const bool found_msgfind = FindSite (site_msgfind);
+
+  uint8_t* key_fmt    = FindString ("key_%03d"); // Key icon names
+  uint8_t* mouse_icon = FindString ("key_a03");  // The middle mouse button's icon
+
+  // The places that build key icon names: mov r9d,eax | lea r8,[key_fmt]
+  std::vector <uint8_t *> icon_sites;
+
+  if (key_fmt != nullptr)
+  {
+    std::vector <uint8_t> bytes, mask;
+    ParsePattern ("44 8B C8 4C 8D 05", bytes, mask);
+
+    for ( uint8_t* p = ScanCode (bytes, mask);
+                   p != nullptr;
+                   p = ScanCode (bytes, mask, p + 1) )
+    {
+      if (DecodeRipTarget (p + 3, 3, 7) == key_fmt)
+        icon_sites.push_back (p);
+    }
+  }
+
+  SK_LOGi0 ( L"Signature scan took %.2f ms",
+               static_cast <double> (SK_QueryPerf ().QuadPart - scan_start) * 1000.0 /
+               static_cast <double> (SK_PerfFreq) );
+
+  uint8_t* anchor =
+    site_dodge.addr  != nullptr ? site_dodge.addr  :
+    site_mouse.addr  != nullptr ? site_mouse.addr  :
+    site_camera.addr != nullptr ? site_camera.addr : nullptr;
+
+  if (anchor != nullptr)
+  {
+    auto* mem =
+      AllocNear (reinterpret_cast <uintptr_t> (anchor), 4096);
+
+    if (mem == nullptr)
+      SK_LOGi0 (L"Could not allocate memory near the executable!");
+
+    else
+    {
+      cave = reinterpret_cast <cave_data_s *> (mem);
+
+      *cave = { };
+
+      for (auto& m : cave->sign_mask) m = 0x80000000;
+
+      cave->deadzone    = 200.0f;
+      cave->mouse_scale = 100.0f;
+
+      cave->min_frame_time  = 0.05f; // Never divide by zero (paused); 1.0 = 60 FPS
+      cave->min_sensitivity = 0.05f; // The game's lowest is 0.1
+
+      emitter_s e;
+                e.p = mem + 256;
+
+      // Input polling (and Taunt key) needs the player input update hook
+      if (found_input)
+      {
+        has_input =
+          MH_OK == SK_CreateFuncHook ( L"NieR:Automata Player Input Update",
+                                         site_input.addr,
+                                         PlayerInputUpdate_Detour,
+                static_cast_p2p <void> (&PlayerInputUpdate_Original) );
+
+        if (has_input)
+          MH_QueueEnableHook (site_input.addr);
+      }
+
+      if (found_dodge && has_input)
+      {
+        auto* stub = BuildDodgeStub (e, site_dodge.addr);
+        WriteJump (site_dodge.addr, stub);
+        has_dodge = true;
+      }
+
+#if 0 // Self-Destruct is the game's "B-Mode" key
+      if (found_suicide && has_input)
+      {
+        auto* stub = BuildSuicideStub (e, site_suicide.addr);
+        WriteJump (site_suicide.addr, stub);
+        has_suicide = true;
+      }
+#endif
+
+      if (found_mouse && found_turn && found_camera && sse41)
+      {
+        auto* mouse  = BuildMouseStub  (e, site_mouse.addr);
+        auto* turn   = BuildTurnStub   (e, site_turn.addr);
+        auto* camera = BuildCameraStub (e, site_camera.addr);
+
+        WriteJump (site_mouse.addr,  mouse,  8);
+        WriteJump (site_turn.addr,   turn,  17);
+        WriteJump (site_camera.addr, camera, 5);
+
+        has_camera = true;
+      }
+
+      // Before the loading screen stub replaces site_uitime's instruction
+      if (site_uitime.addr != nullptr || FindSite (site_uitime))
+        ui_frame_time = DecodeRipTarget (site_uitime.addr, 4, 8);
+
+      if (found_repeat && site_frametime.addr != nullptr)
+      {
+        // Menus freeze the world time step: prefer the UI frame time
+        auto* kb  = BuildRepeatStub (e, site_kbrepeat.addr,  false, ui_frame_time);
+        auto* pad = BuildRepeatStub (e, site_padrepeat.addr, true,  ui_frame_time);
+
+        WriteJump (site_kbrepeat.addr,  kb,  0x2C);
+        WriteJump (site_padrepeat.addr, pad, 0x29);
+
+        has_repeat = true;
+      }
+
+      // call qword ptr [rip+disp] -> call through the cave's GetClientRect pointer
+      if (found_lockpos && site_lockpos.addr [0] == 0xFF && site_lockpos.addr [1] == 0x15)
+      {
+        cave->client_rect_fn =
+          reinterpret_cast <void *> (
+            GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetClientRect")
+          );
+
+        const intptr_t disp =
+          reinterpret_cast <uint8_t *> (&cave->client_rect_fn) - (site_lockpos.addr + 6);
+
+        if (cave->client_rect_fn != nullptr && disp == static_cast <int32_t> (disp))
+        {
+          memcpy (&lockpos_orig_disp, site_lockpos.addr + 2, sizeof (int32_t));
+          lockpos_fixed_disp = static_cast <int32_t> (disp);
+          has_lockpos        = true;
+        }
+      }
+
+      if ( found_keytbl && found_keyupd && found_msgfind &&
+           mouse_icon != nullptr && (! icon_sites.empty ()) && icon_sites.size () <= 8 )
+      {
+        uint8_t* table     = DecodeRipTarget (site_keytbl.addr +  3, 3, 7);
+        uint8_t* pressed   = DecodeRipTarget (site_keytbl.addr + 10, 3, 7);
+        uint8_t* table_end = DecodeRipTarget (site_keytbl.addr + 17, 3, 7);
+
+        key_table      = reinterpret_cast <uint32_t *> (table);
+        key_table_size = static_cast <size_t> (table_end - table) / sizeof (uint32_t);
+        keys_pressed   = reinterpret_cast <uint32_t *> (pressed);
+        keys_held      = keys_pressed - 0x30 / sizeof (uint32_t);
+        keys_repeat    = keys_pressed + 0x18 / sizeof (uint32_t);
+
+        // The key numbers must be unused (or already ours), the key indices must fit the arrays
+        bool usable = key_table_size <= 256;
+
+        for (const auto& button : mouse_buttons)
+        {
+          usable &= button.number < key_table_size && button.index < 192 &&
+                   ( key_table [button.number] == KeyIndex_None ||
+                     key_table [button.number] == button.index );
+        }
+
+        if (! usable)
+          SK_LOGi0 (L"The key table is not as expected; no mouse buttons in the game's key bindings");
+
+        else
+        {
+          for (const auto& button : mouse_buttons)
+          {
+            added_message_s msg = { };
+            snprintf (msg.name, sizeof (msg.name), "CORE_PC_KEY_%03u", button.number);
+            msg.id   = MessageEventId (msg.name);
+            msg.text = button.name;
+            mouse_messages.push_back (msg);
+          }
+
+          const bool hooked =
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Update",
+                                           site_keyupd.addr,
+                                           InputUpdate_Detour,
+                  static_cast_p2p <void> (&InputUpdate_Original) ) &&
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Lookup",
+                                           site_msgfind.addr,
+                                           MessageLookup_Detour,
+                  static_cast_p2p <void> (&MessageLookup_Original) );
+
+          if (hooked)
+          {
+            MH_QueueEnableHook (site_keyupd.addr);
+            MH_QueueEnableHook (site_msgfind.addr);
+
+            auto* stub = BuildIconStub (e, key_fmt, mouse_icon);
+
+            for (auto* site : icon_sites)
+              WriteCall (site, stub, 10);
+
+            has_mouse = true;
+
+            SK_LOGi0 (L"Key table @ %p (%zu keys), key arrays @ %p, %zu key icon sites",
+                        key_table, key_table_size, keys_held, icon_sites.size ());
+          }
+        }
+      }
+
+      // The debug and pause menu keys are read in the input update hook (also made when mouse buttons are not)
+      if ((found_debug || found_pause) && found_keyupd)
+      {
+        bool hooked = InputUpdate_Original != nullptr;
+
+        if (! hooked)
+        {
+          hooked =
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Update",
+                                           site_keyupd.addr,
+                                           InputUpdate_Detour,
+                  static_cast_p2p <void> (&InputUpdate_Original) );
+
+          if (hooked)
+            MH_QueueEnableHook (site_keyupd.addr);
+        }
+
+        if (hooked && found_debug)
+        {
+          auto* stub = BuildDebugMenuStub (e, site_debugmenu.addr);
+          WriteJump (site_debugmenu.addr, stub, 12);
+          has_debugmenu = true;
+        }
+
+        if (hooked && found_pause)
+        {
+          auto* stub = BuildPauseMenuStub (e, site_pausemenu.addr);
+          WriteJump (site_pausemenu.addr, stub, 5);
+          has_pausemenu = true;
+        }
+      }
+
+      if (found_loading)
+      {
+        uint8_t* not_loading = DecodeRipTarget (site_loadflag.addr, 2, 6);
+
+        auto* type = BuildLoadTypeStub (e, site_loadtype.addr, not_loading);
+        auto* wait = BuildLoadWaitStub (e, site_loadwait.addr, not_loading);
+        auto* ui   = BuildUITimeStub   (e, site_uitime.addr,   not_loading);
+
+        WriteJump (site_loadtype.addr, type,  6);
+        WriteJump (site_loadwait.addr, wait, 10);
+        WriteJump (site_uitime.addr,   ui,    8);
+
+        has_fastscreens = true;
+      }
+
+      SK_ReleaseAssert (e.p < mem + 4096);
+
+      FlushInstructionCache (GetCurrentProcess (), mem, 4096);
+    }
+  }
+
+  has_debugflags = InstallDebugFlags ();
+
+  InstallRateFixes ();
+
+  has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
+  has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
+
+  has_threshold = FindSite (site_threshold) && site_threshold.addr [0] == 0x73;
+  has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
+  has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
+
+  // Pod program selection
+  {
+    const bool found_wheel   = FindSite (site_wheel1) && FindSite (site_wheel2);
+    const bool found_padstep = FindSite (site_padstep);
+    const bool found_slide   = FindSite (site_podslide);
+    const bool found_podhud  = FindSite (site_podhud);
+
+    // cmp [rax+1C4h],edi (next) ... cmp [rax+1E0h],edi (previous)
+    const bool padstep_ok =
+      found_padstep && site_padstep.addr [-2]   == 0x39 && site_padstep.addr [-1]   == 0xB8 &&
+                       site_padstep.addr [0x51] == 0x39 && site_padstep.addr [0x52] == 0xB8 &&
+                       site_padstep.addr [0]    != site_padstep.addr [0x53];
+
+    if ( found_wheel && padstep_ok && found_slide &&
+         site_podslide.addr [-1] == 0x0F && site_podslide.addr [0] == 0x84 )
+    {
+      wheel_target [0] = DecodeRipTarget (site_wheel1.addr, 1, 5);
+      wheel_target [1] = DecodeRipTarget (site_wheel2.addr, 1, 5);
+      padstep_orig [0] = site_padstep.addr [0];
+      padstep_orig [1] = site_padstep.addr [0x53];
+
+      has_podorder = true;
+
+      if (found_podhud)
+      {
+        has_podarrow =
+          MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector HUD",
+                                         site_podhud.addr,
+                                         PodHudUpdate_Detour,
+                static_cast_p2p <void> (&PodHudUpdate_Original) );
+
+        if (has_podarrow)
+          MH_QueueEnableHook (site_podhud.addr);
+      }
+    }
+
+    if (FindSite (site_podbits))
+    {
+      has_podkeys =
+        MH_OK == SK_CreateFuncHook ( L"NieR:Automata Player Input Bits",
+                                       site_podbits.addr,
+                                       PlayerInputBits_Detour,
+              static_cast_p2p <void> (&PlayerInputBits_Original) );
+
+      if (has_podkeys)
+        MH_QueueEnableHook (site_podbits.addr);
+
+      // Optional: without it, the selector restarts its fade-in on each key press
+      if (has_podkeys && FindSite (site_podhide))
+      {
+        if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector Hide Check",
+                                            site_podhide.addr,
+                                            PodSelectorHide_Detour,
+                   static_cast_p2p <void> (&PodSelectorHide_Original) ) )
+          MH_QueueEnableHook (site_podhide.addr);
+      }
+    }
+  }
+
+  // Always on: repairs render target sizes left short by a resolution change
+  if (FindSite (site_rtsetup))
+  {
+    has_rtsize =
+      MH_OK == SK_CreateFuncHook ( L"NieR:Automata Render Target Setup",
+                                     site_rtsetup.addr,
+                                     RenderTargetSetup_Detour,
+            static_cast_p2p <void> (&RenderTargetSetup_Original) );
+
+    if (has_rtsize)
+      MH_QueueEnableHook (site_rtsetup.addr);
+  }
+
+  SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
+             L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
+             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
+             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d, "
+             L"Faster Loading Screens: %d",
+               has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize,
+               has_fastscreens );
+
+  ApplySettings ();
+
+  ready.store (true);
+
+  // FAR's own SK_ApplyQueuedHooks has run long before this
+  SK_ApplyQueuedHooks ();
+}
+
+} // namespace
+
+
+bool
+SK_FAR_Input_MenuRepeatFixed (void)
+{
+  return ready && cave != nullptr && cave->menu_repeat != 0;
+}
+
+bool
+SK_FAR_Input_FastLoadScreensAvailable (void)
+{
+  return ready && has_fastscreens;
+}
+
+void
+SK_FAR_Input_SetFastLoadScreens (bool enable)
+{
+  fast_screens = enable;
+
+  if (ready && cave != nullptr)
+    cave->fast_screens = (fast_screens && has_fastscreens) ? 1 : 0;
+}
+
+bool
+SK_FAR_Input_RateFixesAvailable (void)
+{
+  return ready && rate != nullptr && rate_groups > 0;
+}
+
+void
+SK_FAR_Input_SetRateFixes (bool enable)
+{
+  rate_wanted = enable;
+
+  if (rate != nullptr)
+    rate->enabled = enable ? 1 : 0;
+}
+
+std::string
+SK_FAR_Input_RateFixesSummary (void)
+{
+  std::string summary;
+
+  for ( auto* group : { &rate_hacking,   &rate_plship, &rate_shippush, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
+                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
+                        &rate_stop,      &rate_chase,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
+                        &rate_menulist } )
+  {
+    summary += group->installed ? "  + " : "  - (not found) ";
+    summary += group->name;
+    summary += "\n";
+  }
+
+  return summary;
+}
+
+bool
+SK_FAR_Input_DebugMenuOpen (void)
+{
+  return ready && tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
+}
+
+bool
+SK_FAR_Input_ControlPanel (void)
+{
+  if (! ready)
+    return false;
+
+  bool changed = false;
+
+  auto Keybinding =
+  [](SK_Keybind* binding, sk::ParameterStringW* param) -> bool
+  {
+    std::string label =
+      SK_WideCharToUTF8 (binding->human_readable);
+
+    if (label.empty ())
+      label = "(none)";
+
+    ImGui::PushID (binding->bind_name);
+
+    if (SK_ImGui_KeybindSelect (binding, label.c_str ()))
+      ImGui::OpenPopup (        binding->bind_name);
+
+    std::wstring original_binding =
+                            binding->human_readable;
+
+    SK_ImGui_KeybindDialog (binding);
+
+    ImGui::PopID ();
+
+    if (original_binding != binding->human_readable)
+    {
+      param->store (binding->human_readable);
+      return true;
+    }
+
+    return false;
+  };
+
+  auto Unavailable = [](bool available)
+  {
+    if (! available)
+    {
+      ImGui::SameLine     ();
+      ImGui::TextDisabled ("(not supported by this game version)");
+    }
+  };
+
+  // Key bindings, mouse buttons and sensitivity
+  if (ImGui::CollapsingHeader ("Keyboard & Mouse", ImGuiTreeNodeFlags_DefaultOpen))
+  {
+    ImGui::TreePush ("");
+
+    // Keys
+    ImGui::BeginGroup ();
+    ImGui::TextUnformatted ("Dodge");
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::TextUnformatted ("Self-Destruct");
+#endif
+    ImGui::TextUnformatted ("Taunt (A2)");
+    ImGui::TextUnformatted ("Next Pod Program");
+    ImGui::TextUnformatted ("Previous Pod Program");
+    ImGui::TextUnformatted ("Open Debug Menu");
+    ImGui::TextUnformatted ("Force Pause Menu");
+    ImGui::EndGroup   ();
+    ImGui::SameLine   (0.0f, 30.0f);
+    ImGui::BeginGroup ();
+    ImGui::BeginDisabled (! has_dodge);
+    changed |= Keybinding (&settings.dodge_key,   settings.ini.dodge_key);
+    ImGui::EndDisabled   ();
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::BeginDisabled (! has_suicide);
+    changed |= Keybinding (&settings.suicide_key, settings.ini.suicide_key);
+    ImGui::EndDisabled   ();
+#endif
+    ImGui::BeginDisabled (! has_input);
+    changed |= Keybinding (&settings.taunt_key,   settings.ini.taunt_key);
+    ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_podkeys);
+    changed |= Keybinding (&settings.pod_next_key, settings.ini.pod_next_key);
+    changed |= Keybinding (&settings.pod_prev_key, settings.ini.pod_prev_key);
+    ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_debugmenu);
+    changed |= Keybinding (&settings.debug_menu_key, settings.ini.debug_menu_key);
+    ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_pausemenu);
+    changed |= Keybinding (&settings.pause_menu_key, settings.ini.pause_menu_key);
+    ImGui::EndDisabled   ();
+    ImGui::EndGroup   ();
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Click a key to rebind it.\n\n"
+                          "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
+                          "the game's Alt + Right / Left (whose Alt cannot be rebound).\n\n"
+                          "Open Debug Menu opens the game's built-in debug menu (normally Right Trigger + Back on "
+                          "a gamepad); it is used with the keyboard as usual once open.\n\n"
+                          "Force Pause Menu: press it, then pause within 5 seconds, to get the full Pause Menu "
+                          "(map, items, save / load) where the game would only show the Pause Screen, such as "
+                          "mid-jump or in a conversation that does not end. Saving during an event may not "
+                          "restore it properly; loading a save is the safe use.%s",
+                          has_debugflags ? "\n\nIts FLAG TOOLS also list 15 debug flags the game still uses but "
+                                           "does not show: debug cameras, invincibility, unlimited slow motion "
+                                           "and gauge, hacking auto fire, hiding the UI, and stopping models, "
+                                           "effects, the camera or hit checks."
+                                         : "" );
+
+    ImGui::Separator ();
+
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
+    {
+      changed = true;
+      settings.ini.mouse_bindable->store (settings.mouse_bindable);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
+                          "Actions bound to them have no key while this is off (bind them again)." );
+    Unavailable (has_mouse);
+
+    // Mouse camera
+    ImGui::BeginDisabled (! has_camera);
+    if (ImGui::Checkbox ("Raw-Input Mouse Camera", &settings.camera_fix))
+    {
+      changed = true;
+      settings.ini.camera_fix->store (settings.camera_fix);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
+                          "and the camera diving in on fast flicks.\n\n"
+                          "Requires a CPU with SSE4.1." );
+    Unavailable (has_camera);
+
+    if (settings.camera_fix && has_camera)
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 10.0f, "%.2f"))
+      {
+        changed = true;
+        settings.ini.mouse_sensitivity->store (settings.mouse_sensitivity);
+      }
+
+      if (ImGui::IsItemHovered () && site_sens.addr != nullptr)
+        ImGui::SetTooltip ( "The mouse ignores the game's Horizontal and Vertical camera sensitivity, "
+                            "which now only affect the gamepad.\n\n"
+                            "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees\n"
+                            "per mouse count, the same both ways. Ctrl+Click to type in a value." );
+
+      ImGui::TreePop ();
+    }
+
+    // Needs the per-frame input update hook (installed with the mouse button support)
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
+    {
+      changed = true;
+      settings.ini.custom_cursor->store (settings.custom_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+                          "shows the cursor.  Only this game's window is affected." );
+    Unavailable (has_mouse);
+
+    if (settings.custom_cursor && has_mouse)
+    {
+      ImGui::TreePush ("");
+
+      static char file [MAX_PATH * 3] = { };
+      static bool init                = false;
+
+      if (! init)
+      {
+        strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
+        init = true;
+      }
+
+      if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+      {
+        changed = true;
+        settings.cursor_file = SK_UTF8ToWideChar (file);
+        settings.ini.cursor_file->store (settings.cursor_file);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+                            "folder.  Press Enter to load it." );
+
+      if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+      }
+
+      ImGui::TreePop ();
+    }
+
+    ImGui::TreePop ();
+  }
+
+  // Changes to how the game itself behaves
+  if (ImGui::CollapsingHeader ("Fixes"))
+  {
+    ImGui::TreePush ("");
+
+    ImGui::BeginDisabled (! has_dodge);
+    if (ImGui::Checkbox ("Disable Double-Tap Dodge", &settings.no_double_tap_dodge))
+    {
+      changed = true;
+      settings.ini.no_double_tap_dodge->store (settings.no_double_tap_dodge);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
+    Unavailable (has_dodge);
+
+    ImGui::BeginDisabled (! has_taunt);
+    if (ImGui::Checkbox ("Disable Hold-Light-Attack Taunt", &settings.no_hold_taunt))
+    {
+      changed = true;
+      settings.ini.no_hold_taunt->store (settings.no_hold_taunt);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
+    Unavailable (has_taunt);
+
+    ImGui::BeginDisabled (! has_pod);
+    if (ImGui::Checkbox ("Disable Left + Right Mouse Pod Fire", &settings.no_mouse_pod_fire))
+    {
+      changed = true;
+      settings.ini.no_mouse_pod_fire->store (settings.no_mouse_pod_fire);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
+    Unavailable (has_pod);
+
+    ImGui::BeginDisabled (! has_mmb);
+    if (ImGui::Checkbox ("Disable Middle Mouse Reset Camera", &settings.no_mmb_camera_reset))
+    {
+      changed = true;
+      settings.ini.no_mmb_camera_reset->store (settings.no_mmb_camera_reset);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
+                          "in the game's settings (End by default) still does.\n\n"
+                          "Frees Mouse 3 for other actions in the game's key bindings." );
+    Unavailable (has_mmb);
+
+    ImGui::BeginDisabled (! has_mmbrun);
+    if (ImGui::Checkbox ("Disable Middle Mouse Auto-Run", &settings.no_mmb_autorun))
+    {
+      changed = true;
+      settings.ini.no_mmb_autorun->store (settings.no_mmb_autorun);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
+                          "Auto-Run in the game's settings (R by default) still does." );
+    Unavailable (has_mmbrun);
+
+    ImGui::BeginDisabled (! has_cursor);
+    if (ImGui::Checkbox ("Center the Mouse Cursor in Menus", &settings.center_cursor))
+    {
+      changed = true;
+      settings.ini.center_cursor->store (settings.center_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
+                          "in the middle of the game window instead of the top-left corner." );
+    Unavailable (has_cursor);
+
+    ImGui::BeginDisabled (! has_lockpos);
+    if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
+    {
+      changed = true;
+      settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+                          "window (shown for a moment in its bottom-right corner) instead of to its middle." );
+    Unavailable (has_lockpos);
+
+    ImGui::BeginDisabled (! has_podorder);
+    if (ImGui::Checkbox ("Consistent Pod Program Selection", &settings.pod_order))
+    {
+      changed = true;
+      settings.ini.pod_order->store (settings.pod_order);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Right selects the next Pod program (A -> B -> C) in both the Shortcuts wheel and the "
+                          "small selector in the bottom-left corner, with the keyboard and the D-Pad alike.\n\n"
+                          "The selector's new program slides in from the side that was pressed, and its arrows "
+                          "no longer light up (the game only lit the wrong one)." );
+    Unavailable (has_podorder);
+
+    ImGui::BeginDisabled (! has_repeat);
+    if (ImGui::Checkbox ("Menu Key Repeat Independent of Frame Rate", &settings.menu_repeat))
+    {
+      changed = true;
+      settings.ini.menu_repeat->store (settings.menu_repeat);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
+                          "so menus no longer need the 60 FPS limit.\n\n"
+                          "Experimental: with menus above 60 FPS, scrolling to the end of an NPC's Achievement "
+                          "Store and closing it can leave the conversation stuck (no farewell). The Force Pause "
+                          "Menu key gets out of it." );
+    Unavailable (has_repeat);
+
+    ImGui::TreePop ();
+  }
+
+  if (changed)
+    ApplySettings ();
+
+  return changed;
+}
