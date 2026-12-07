@@ -126,6 +126,7 @@ SK_GetCurrentGameID (void) noexcept
           { L"watch_dogs.exe",                         SK_GAME_ID::WatchDogs                    },
           { L"WatchDogs2.exe",                         SK_GAME_ID::WatchDogs2                   },
           { L"NieRAutomata.exe",                       SK_GAME_ID::NieRAutomata                 },
+          { L"NieRAutomataCompat.exe",                 SK_GAME_ID::NieRAutomata                 }, // Windows 7 compatible executable
           { L"Warframe.x64.exe",                       SK_GAME_ID::Warframe_x64                 },
           { L"LEGOLCUR_DX11.exe",                      SK_GAME_ID::LEGOCityUndercover           },
           { L"Sacred.exe",                             SK_GAME_ID::Sacred                       },
