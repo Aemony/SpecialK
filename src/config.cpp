@@ -351,7 +351,8 @@ SK_GetCurrentGameID (void) noexcept
           { L"iw7_ship.exe",                           SK_GAME_ID::CallOfDuty_InfiniteWarfare   },
           // Despite the name, this is the game itself; listing it keeps the
           //   generic "Launcher" substring test from making SK back out.
-          { L"PrinceOfPersia_Launcher.exe",            SK_GAME_ID::PrinceOfPersia_2008          }
+          { L"PrinceOfPersia_Launcher.exe",            SK_GAME_ID::PrinceOfPersia_2008          },
+          { L"WorldOfTanks.exe",                       SK_GAME_ID::WorldOfTanks                 }
         };
 
     first_check  = false;
@@ -4717,6 +4718,12 @@ auto DeclKeybind =
       } break;
 
 #ifdef _M_AMD64
+      case SK_GAME_ID::WorldOfTanks:
+        // The engine translates the backbuffer's format using a fixed table that has no
+        //   BGRA8 Typeless entry, and it terminates itself if the lookup fails.
+        config.render.dxgi.typed_backbuffers = true;
+        break;
+
       case SK_GAME_ID::CrimsonDesert:
       {
         // Prevent the Ctrl+Shift debug shenanigans in this game from
