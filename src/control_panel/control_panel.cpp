@@ -8584,6 +8584,11 @@ SK_ImGui_StageNextFrame (void)
     if (implot_demo)   ImPlot::ShowDemoWindow    ( );
   }
 
+  // Plug-in windows (e.g. debug tools), whether or not the control panel is open
+  for ( auto draw_windows : plugin_mgr->draw_window_fns ) { ImGui::PushID (draw_windows);
+             draw_windows (SK_ImGui_Visible);                ImGui::PopID  (            );
+  }
+
 
   // Don't draw widgets on the first frame, stuff may not be
   //   fully initialized yet...
