@@ -322,5 +322,67 @@ D3D11_Draw_Override (
   _In_ UINT                 StartVertexLocation ) noexcept;
 
 
+// Keyboard & Mouse input fixes (nier_input.cpp)
+void SK_FAR_Input_Init         (void);
+bool SK_FAR_Input_ControlPanel (void);
+bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
+bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
+void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
+float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (nier.cpp)
+bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
+void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
+bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes for animations that count frames
+void        SK_FAR_Input_SetRateFixes       (bool enable);
+std::string SK_FAR_Input_RateFixesSummary   (void);        // One line per fix, + installed / - not found
+uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
+bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
+bool        SK_FAR_Input_RunOnGameThread    (void (*call)(void));                    // Once, at the next input update (game thread)
+bool        SK_FAR_Input_InjectKey          (int index, int frames);                 // Hold the game's key index for N input updates (pressed on the first)
+
+// Game globals found by the input patches (on their own thread: ready once they are done)
+struct SK_FAR_GameGlobals
+{
+  using timer_get_pfn = float (*)(void* timer);   // Time step, in 60 FPS frames
+
+  const volatile uint32_t* pause_phase = nullptr; // 1 gameplay, 2 pause menu, 4 pause screen
+  const volatile uint32_t* pause_step  = nullptr;
+  const volatile uint32_t* not_loading = nullptr; // 0 while loading
+  const volatile uint32_t* flags       = nullptr; // Debug flag group 0 (DBG); script flags start 0x80 before it
+  void*                    timer       = nullptr;
+  timer_get_pfn            timer_get   = nullptr;
+  volatile bool            ready       = false;
+};
+
+// One script event trigger (event_trigger), see nier_input.cpp
+struct SK_FAR_ScriptTrigger
+{
+  uintptr_t trigger  = 0;
+  int       manager  = 0;     // Index in the script manager list
+  uint32_t  kind     = 0;
+  bool      done     = false;
+  bool      busy     = false; // Handler running (its fiber has not returned)
+  uint64_t  fiber    = 0;     // Handler fiber (kept after it returns)
+  int       depth    = -1;    // Handler fiber's call depth (-1 = unknown)
+  char      name [64] = { };  // Owner script
+};
+
+// Called with each frame's signal read list as it rotates out (signal store locked)
+using SK_FAR_SignalSink_pfn = void (*)(const uint8_t* list);
+
+const SK_FAR_GameGlobals& SK_FAR_Input_GameGlobals    (void);
+bool                      SK_FAR_Input_SetSignalSink  (SK_FAR_SignalSink_pfn sink); // false: signal hooks not installed
+size_t                    SK_FAR_Input_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max);
+
+// Actor tracker, a debugging aid (nier_actors.cpp)
+void SK_FAR_Actors_Init         (void);
+void SK_FAR_Actors_Tick         (void); // Once per frame
+bool SK_FAR_Actors_ControlPanel (void); // "Open Debug Tools"
+void SK_FAR_Actors_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
+void SK_FAR_Actors_RegisterCommands (void); // FAR.Debug console command
+
+// Debug pause / frame step: called once per frame with the game's time scale; returns true
+//   when it changed it (0 while paused, 1 for each stepped frame)
+bool SK_FAR_Debug_TimeScale (float& scale);
+
 
 #endif /* __SK__PlugIn__NieR_H__ */
