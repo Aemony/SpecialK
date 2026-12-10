@@ -667,10 +667,21 @@ XInputGetState1_4_Detour (
           InterlockedIncrement (&last_packet [0]) + 1;
       }
     }
+
+    // A plug-in's virtual gamepad
+    if (SK_XInput_VirtualPad != nullptr && SK_XInput_VirtualPad (pState))
+    {
+      pState->dwPacketNumber =
+        InterlockedIncrement (&last_packet [0]) + 1;
+
+      dwRet = ERROR_SUCCESS;
+    }
   }
 
   return dwRet;
 }
+
+SK_XInput_VirtualPad_pfn SK_XInput_VirtualPad = nullptr;
 
 void
 SK_XInput_ApplyRemapping (XINPUT_STATE* state)

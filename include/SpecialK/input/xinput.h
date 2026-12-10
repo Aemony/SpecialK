@@ -246,6 +246,11 @@ void         SK_XInput_Refresh                (UINT iJoyID);
 const char*  SK_XInput_GetPrimaryHookName     (void);
 void         SK_XInput_DeferredStatusChecks   (void);
 void         SK_XInput_TalesOfAriseButtonSwap (XINPUT_STATE *pState);
+
+// A plug-in's virtual gamepad for the game's slot 0 (XInput 1.4): when it returns true, the game
+//   gets pState as the plug-in left it, connected, as a new packet (test automation)
+using SK_XInput_VirtualPad_pfn = bool (*)(XINPUT_STATE* pState);
+extern SK_XInput_VirtualPad_pfn SK_XInput_VirtualPad;
 FARPROC      SK_XInput_GetProcAddress         (HMODULE hModule, PCSTR lpFuncName, LPCVOID pCaller);
 
 bool
