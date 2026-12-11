@@ -82,6 +82,8 @@ using SK_PlugIn_PresentFirstFrame_pfn = HRESULT (__stdcall *)( IUnknown*,
                                                                UINT, UINT  );
 using SK_PlugIn_Init_pfn              = void    (          *)( void        );
 using SK_PlugIn_ControlPanelCfg_pfn   = bool    (          *)( void        );
+using SK_PlugIn_DrawWindows_pfn       = void    (          *)( bool
+                                                               control_panel_open );
 using SK_AchievementUnlock_pfn        = void    (          *)
                                        (SK_AchievementManager::Achievement*);
 
@@ -99,6 +101,7 @@ struct SK_PluginRegistry
 
   std::set <SK_PlugIn_Init_pfn>                     init_fns;
   std::set <SK_PlugIn_ControlPanelCfg_pfn>        config_fns;
+  std::set <SK_PlugIn_DrawWindows_pfn>       draw_window_fns; // Every frame: a plug-in's own ImGui windows
   std::set <SK_PlugIn_PresentFirstFrame_pfn> first_frame_fns;
   std::set <SK_EndFrame_pfn>                   end_frame_fns;
   std::set <SK_BeginFrame_pfn>               begin_frame_fns;
