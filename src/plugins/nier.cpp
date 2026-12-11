@@ -36,6 +36,8 @@
 #include <SpecialK/render/d3d11/d3d11_core.h>
 #include <SpecialK/render/d3d11/d3d11_state_tracker.h>
 
+#include <imgui/font_awesome.h>
+
 
 
 #define FAR_VERSION_NUM L"0.10.3"
@@ -132,6 +134,7 @@ struct far_game_state_s
   bool isLoading  (void) { return ( pLoading   != nullptr && (*pLoading   & 0x1) != 0 ); }
   bool isHacking  (void) { return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 ); } // 2017 code only
   bool isShorting (void) { return ( pShortcuts != nullptr && (*pShortcuts & 0x1) != 0 ); }
+  bool needFPSCap2(void) { return ( isInMenu() || isLoading() || isHacking() || isShorting() ); }
 
   // In the 2021+ code the loading flag means resources are waiting to be processed, not a
   //   loading screen: it stays set for seconds after a load, and the menu (the first time
@@ -5916,6 +5919,16 @@ SK_FAR_PlugInCfg (void)
       bool remove_cap = far_uncap_fps->get_value ();
 
 #ifdef WORKING_FPS_UNCAP
+
+      if (game_state.needFPSCap2())
+      {
+        ImGui::BeginGroup    ();
+        ImGui::TextColored   ( ImVec4 (1.f, 1.f, 0.f, 1.f),
+                               "  " ICON_FA_EXCLAMATION_TRIANGLE );
+        ImGui::SameLine      ();
+        ImGui::BeginDisabled ();
+      }
+
       if (ImGui::Checkbox ("Remove 60 FPS Cap  ", &remove_cap))
       {
         changed = true;
@@ -5930,11 +5943,28 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      if (ImGui::IsItemHovered ())
+      if (game_state.needFPSCap2())
+      {
+        ImGui::EndDisabled   ();
+        ImGui::EndGroup      ();
+      }
+
+      if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
       {
         ImGui::BeginTooltip  ();
-        ImGui::Text          ("Can be toggled with "); ImGui::SameLine ();
-        ImGui::TextColored   (ImVec4 (1.0f, 0.8f, 0.1f, 1.0f), "Ctrl + Shift + .");
+
+        if (game_state.needFPSCap2())
+        {
+          ImGui::Text        ("An FPS cap is currently being enforced for compatibility reasons.");
+          ImGui::Text        ("The setting will be made available in-game during regular gameplay.");
+        }
+
+        else
+        {
+          ImGui::Text          ("Can be toggled with "); ImGui::SameLine ();
+          ImGui::TextColored   (ImVec4 (1.0f, 0.8f, 0.1f, 1.0f), "Ctrl + Shift + .");
+        }
+        
         ImGui::Separator     ();
         ImGui::TreePush      ("");
 
