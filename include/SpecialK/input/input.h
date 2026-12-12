@@ -1490,4 +1490,17 @@ extern void SK_Bluetooth_InitPowerMgmt (void);
 bool SK_HID_IsDeviceDualSenseCompatible (USHORT vid, USHORT pid);
 bool SK_HID_IsDeviceDualSense           (const wchar_t* wszDevicePath);
 
+// A plug-in's input filters (test recording and replay): each sees what the game is given, after
+//   Special K's own filtering, and may change it.
+//
+//   Keyboard: GetKeyboardState (256 virtual key bytes, dinput = false) and DirectInput 8 keyboards
+//     (256 DIK scan code bytes, dinput = true).
+//   Mouse:    DirectInput 8 GetDeviceState (DIMOUSESTATE or DIMOUSESTATE2, by cbData); returning true
+//     makes the call succeed (a replay while the device isn't acquired).
+using SK_Input_KeyboardFilter_pfn = void (*)(BYTE* keys, bool dinput);
+using SK_Input_DI8MouseFilter_pfn = bool (*)(DWORD cbData, void* state);
+
+extern SK_Input_KeyboardFilter_pfn SK_Input_KeyboardFilter;
+extern SK_Input_DI8MouseFilter_pfn SK_Input_DI8MouseFilter;
+
 #endif /* __SK__INPUT_H__ */

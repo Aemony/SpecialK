@@ -1311,6 +1311,9 @@ IDirectInputDevice8_GetDeviceState_Detour ( LPDIRECTINPUTDEVICE8 This,
 
       else
         SK_DI8_VIEW (sk_input_dev_type::Keyboard);
+
+      if (SK_Input_KeyboardFilter != nullptr && cbData == 256)
+          SK_Input_KeyboardFilter (static_cast <BYTE *> (lpvData), true);
     }
 
     else if ( cbData == sizeof (DIMOUSESTATE2) ||
@@ -1334,6 +1337,9 @@ IDirectInputDevice8_GetDeviceState_Detour ( LPDIRECTINPUTDEVICE8 This,
 
       else
         SK_DI8_VIEW (sk_input_dev_type::Mouse);
+
+      if (SK_Input_DI8MouseFilter != nullptr && SK_Input_DI8MouseFilter (cbData, lpvData))
+        hr = DI_OK;
     }
   }
 

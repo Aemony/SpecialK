@@ -598,10 +598,16 @@ GetKeyboardState_Detour (PBYTE lpKeyState) noexcept
       SK_Win32_Backend->markRead (sk_win32_func::GetKeyboardState);
     else
       SK_Win32_Backend->markHidden (sk_win32_func::GetKeyboardState);
+
+    if (SK_Input_KeyboardFilter != nullptr)
+        SK_Input_KeyboardFilter (lpKeyState, false);
   }
 
   return bRet;
 }
+
+SK_Input_KeyboardFilter_pfn SK_Input_KeyboardFilter = nullptr;
+SK_Input_DI8MouseFilter_pfn SK_Input_DI8MouseFilter = nullptr;
 
 SK_LazyGlobal <std::unordered_map <char, char>> SK_Keyboard_LH_Arrows;
 
