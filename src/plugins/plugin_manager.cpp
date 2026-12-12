@@ -51,6 +51,16 @@ namespace
     // The last stage loaded, -1 before the first: some stages are asked for often
     std::atomic <int>               stage_done = -1;
 
+    // Special K's catalog for this game, and catalog installs under way or done (by name)
+    std::vector <SK_ManagedPlugIn>  catalog;
+    std::map <std::wstring, std::wstring>
+                                    catalog_status;
+
+    // Folders of "auto_install": "live" plug-ins installed in the background, to load
+    //   at the end of a frame (under lock)
+    std::vector <std::wstring>      live_installs;
+    std::atomic <bool>              live_install_pending = false;
+
     // Live reload: names asked for (under lock), and when development DLLs were last looked at
     std::vector <std::wstring>      reload_queue;
     std::atomic <bool>              reload_pending = false;
@@ -121,6 +131,9 @@ namespace
     return file.Machine;
   }
 
+  bool parse_manifest ( const nlohmann::json& j, const fs::path& folder, SK_PlugInFolder kind,
+                        SK_ManagedPlugIn& p, std::wstring& error );
+
   bool read_manifest ( const fs::path& folder, SK_PlugInFolder kind,
                        SK_ManagedPlugIn& p, std::wstring& error )
   {
@@ -132,9 +145,13 @@ namespace
       return false;
     }
 
-    const nlohmann::json j =
-      nlohmann::json::parse (f, nullptr, false);
+    return
+      parse_manifest (nlohmann::json::parse (f, nullptr, false), folder, kind, p, error);
+  }
 
+  bool parse_manifest ( const nlohmann::json& j, const fs::path& folder, SK_PlugInFolder kind,
+                        SK_ManagedPlugIn& p, std::wstring& error )
+  {
     if (j.is_discarded () || ! j.is_object ())
     {
       error = L"plugin.json is not a JSON object";
@@ -213,6 +230,18 @@ namespace
       p.signing_key = json_string (*update, "signing_key");
     }
 
+    if (const auto install = json_string (j, "auto_install"); ! install.empty ())
+    {
+      if      (_wcsicmp (install.c_str (), L"boot")       == 0) p.auto_install = SK_PlugInAutoInstall::Boot;
+      else if (_wcsicmp (install.c_str (), L"live")       == 0) p.auto_install = SK_PlugInAutoInstall::Live;
+      else if (_wcsicmp (install.c_str (), L"next_start") == 0) p.auto_install = SK_PlugInAutoInstall::NextStart;
+      else
+      {
+        error = L"plugin.json has an unknown auto_install";
+        return false;
+      }
+    }
+
     return true;
   }
 
@@ -286,6 +315,94 @@ namespace
     return p.kind != SK_PlugInFolder::Global;
   }
 
+  // Whether the plug-in at m.plugins [i] can load, and its settings
+  void settle (manager_s& m, size_t i)
+  {
+    auto& p = m.plugins [i];
+
+    p.enabled = setting_enabled (p);
+
+    if (! p.dll.empty ())
+    {
+      p.dll_path = (fs::path (p.folder) / p.dll).wstring ();
+
+      if (PathFileExistsW (p.dll_path.c_str ()))
+        p.version = SK_GetDLLVersionStr (p.dll_path.c_str ());
+    }
+
+    for (size_t j = 0; j < i; ++j)
+    {
+      if (_wcsicmp (m.plugins [j].name.c_str (), p.name.c_str ()) == 0)
+      {
+        p.status = SK_PlugInStatus::Duplicate;
+        p.detail = L"Loads from " + m.plugins [j].folder + L" instead";
+        break;
+      }
+    }
+
+    if (p.status == SK_PlugInStatus::Duplicate)
+      return;
+
+    const WORD machine_wanted =
+      SK_RunLHIfBitness (64, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386);
+
+    if (p.dll.empty ())
+    {
+      p.status = SK_PlugInStatus::Unavailable;
+      p.detail = std::wstring (L"No ") + this_arch () + L" DLL";
+    }
+
+    else if (! PathFileExistsW (p.dll_path.c_str ()))
+    {
+      p.status = SK_PlugInStatus::Unavailable;
+      p.detail = p.dll + L" is missing";
+    }
+
+    else if (pe_machine (p.dll_path) != machine_wanted)
+    {
+      p.status = SK_PlugInStatus::Unavailable;
+      p.detail = p.dll + L" is not an " + this_arch () + L" DLL";
+    }
+
+    else if (p.api_major != SK_PLUGIN_API_MAJOR || p.api_minor > SK_PLUGIN_API_MINOR)
+    {
+      p.status = SK_PlugInStatus::Incompatible;
+      p.detail = SK_FormatStringW ( L"Needs plug-in API %u.%u; Special K has %u.%u",
+                                      p.api_major, p.api_minor,
+                                        SK_PLUGIN_API_MAJOR, SK_PLUGIN_API_MINOR );
+    }
+
+    else if (! p.enabled)
+    {
+      p.status = SK_PlugInStatus::Disabled;
+    }
+
+    else if (SK_Import_HasPlugIn (PathFindFileNameW (p.dll.c_str ())))
+    {
+      p.status = SK_PlugInStatus::Imported;
+      p.detail = L"An [Import.*] entry loads " + std::wstring (PathFindFileNameW (p.dll.c_str ()));
+    }
+  }
+
+  void log_found (const SK_ManagedPlugIn& p)
+  {
+    std::wstring folder = p.folder;
+
+    SK_LOGs0 ( __SK_SUBSYSTEM__, L"Found %ws (%hs, %hs stage) in %ws: %hs%ws%ws",
+                 p.name.c_str (),
+                 SK_PlugInManager_FolderName (p.kind),
+                 SK_PlugInManager_StageName  (p.stage),
+                 SK_StripUserNameFromPathW   (folder.data ()),
+                 SK_PlugInManager_StatusName (p.status),
+                 p.detail.empty () ? L"" : L"; ", p.detail.c_str () );
+
+    if (p.game_scope && p.kind == SK_PlugInFolder::Global)
+    {
+      SK_LOGs0 ( __SK_SUBSYSTEM__, L" * %ws is made for one game but is installed for every game",
+                   p.name.c_str () );
+    }
+  }
+
   void find_plugins (manager_s& m)
   {
     for (const auto& folder : SK_PlugInManager_DevFolders ())
@@ -299,91 +416,10 @@ namespace
       [] (const SK_ManagedPlugIn& a, const SK_ManagedPlugIn& b) { return a.kind < b.kind; } );
 
     for (size_t i = 0; i < m.plugins.size (); ++i)
-    {
-      auto& p = m.plugins [i];
-
-      p.enabled = setting_enabled (p);
-
-      if (! p.dll.empty ())
-      {
-        p.dll_path = (fs::path (p.folder) / p.dll).wstring ();
-
-        if (PathFileExistsW (p.dll_path.c_str ()))
-          p.version = SK_GetDLLVersionStr (p.dll_path.c_str ());
-      }
-
-      for (size_t j = 0; j < i; ++j)
-      {
-        if (_wcsicmp (m.plugins [j].name.c_str (), p.name.c_str ()) == 0)
-        {
-          p.status = SK_PlugInStatus::Duplicate;
-          p.detail = L"Loads from " + m.plugins [j].folder + L" instead";
-          break;
-        }
-      }
-
-      if (p.status == SK_PlugInStatus::Duplicate)
-        continue;
-
-      const WORD machine_wanted =
-        SK_RunLHIfBitness (64, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386);
-
-      if (p.dll.empty ())
-      {
-        p.status = SK_PlugInStatus::Unavailable;
-        p.detail = std::wstring (L"No ") + this_arch () + L" DLL";
-      }
-
-      else if (! PathFileExistsW (p.dll_path.c_str ()))
-      {
-        p.status = SK_PlugInStatus::Unavailable;
-        p.detail = p.dll + L" is missing";
-      }
-
-      else if (pe_machine (p.dll_path) != machine_wanted)
-      {
-        p.status = SK_PlugInStatus::Unavailable;
-        p.detail = p.dll + L" is not an " + this_arch () + L" DLL";
-      }
-
-      else if (p.api_major != SK_PLUGIN_API_MAJOR || p.api_minor > SK_PLUGIN_API_MINOR)
-      {
-        p.status = SK_PlugInStatus::Incompatible;
-        p.detail = SK_FormatStringW ( L"Needs plug-in API %u.%u; Special K has %u.%u",
-                                        p.api_major, p.api_minor,
-                                          SK_PLUGIN_API_MAJOR, SK_PLUGIN_API_MINOR );
-      }
-
-      else if (! p.enabled)
-      {
-        p.status = SK_PlugInStatus::Disabled;
-      }
-
-      else if (SK_Import_HasPlugIn (PathFindFileNameW (p.dll.c_str ())))
-      {
-        p.status = SK_PlugInStatus::Imported;
-        p.detail = L"An [Import.*] entry loads " + std::wstring (PathFindFileNameW (p.dll.c_str ()));
-      }
-    }
+      settle (m, i);
 
     for (const auto& p : m.plugins)
-    {
-      std::wstring folder = p.folder;
-
-      SK_LOGs0 ( __SK_SUBSYSTEM__, L"Found %ws (%hs, %hs stage) in %ws: %hs%ws%ws",
-                   p.name.c_str (),
-                   SK_PlugInManager_FolderName (p.kind),
-                   SK_PlugInManager_StageName  (p.stage),
-                   SK_StripUserNameFromPathW   (folder.data ()),
-                   SK_PlugInManager_StatusName (p.status),
-                   p.detail.empty () ? L"" : L"; ", p.detail.c_str () );
-
-      if (p.game_scope && p.kind == SK_PlugInFolder::Global)
-      {
-        SK_LOGs0 ( __SK_SUBSYSTEM__, L" * %ws is made for one game but is installed for every game",
-                     p.name.c_str () );
-      }
-    }
+      log_found (p);
   }
 
   bool read_file (const std::wstring& path, std::vector <char>& data)
@@ -532,7 +568,7 @@ namespace
       LoadLibraryExW (shadow.c_str (), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   }
 
-  void load (SK_ManagedPlugIn& p)
+  void load (SK_ManagedPlugIn& p, uint32_t flags = SK_PLUGIN_INIT_BOOT)
   {
     std::wstring folder = p.folder;
 
@@ -572,7 +608,7 @@ namespace
     //   plug-in for the recovery check
     SK_PlugInUpdate_MarkStarting (p);
 
-    if (! SK_PlugInAPI_InitModule (hModule, SK_PLUGIN_INIT_BOOT))
+    if (! SK_PlugInAPI_InitModule (hModule, flags))
     {
       p.hModule = nullptr;
       p.status  = SK_PlugInStatus::Failed;
@@ -602,6 +638,175 @@ namespace
 
 namespace
 {
+  bool installed (const manager_s& m, const std::wstring& name)
+  {
+    return
+      std::any_of (m.plugins.begin (), m.plugins.end (),
+        [&](const SK_ManagedPlugIn& p) { return _wcsicmp (p.name.c_str (), name.c_str ()) == 0; });
+  }
+
+  bool ini_false (const std::wstring& section, const wchar_t* key)
+  {
+    auto ini = SK_GetDLLConfig ();
+
+    if (ini == nullptr || ! ini->contains_section (section.c_str ()))
+      return false;
+
+    auto& sec = ini->get_section (section.c_str ());
+
+    if (! sec.contains_key (key))
+      return false;
+
+    const std::wstring& value =
+      sec.get_value (key);
+
+    return (_wcsicmp (value.c_str (), L"false") == 0 || value == L"0");
+  }
+
+  // [PlugIns] AutoInstall=false turns automatic installs off for the game, and
+  //   [PlugIn.<name>] Enable=false for one plug-in
+  bool auto_install_allowed (const SK_ManagedPlugIn& c)
+  {
+    return
+      c.auto_install != SK_PlugInAutoInstall::None &&
+      ! ini_false (L"PlugIns",                 L"AutoInstall") &&
+      ! ini_false (settings_section (c.name),  L"Enable");
+  }
+
+  // With the manager's lock held: downloads and installs a catalog plug-in on a
+  //   background thread. automatic: "auto_install" asked for it, not the control panel
+  void install_in_background (manager_s& m, const SK_ManagedPlugIn& c, bool automatic)
+  {
+    // Under way or done; a failed install can be tried again
+    if (const auto it = m.catalog_status.find (c.name); it != m.catalog_status.end () &&
+          (it->second == L"Downloading..." || it->second.rfind (L"Installed", 0) == 0))
+      return;
+
+    m.catalog_status [c.name] = L"Downloading...";
+
+    std::thread ( [c, automatic]
+    {
+      SetCurrentThreadDescription (L"[SK] Plug-In Catalog Install");
+
+      std::wstring status;
+
+      const bool ok =
+        SK_PlugInUpdate_InstallInto (c, c.folder, status);
+
+      const bool live =
+        ok && automatic && c.auto_install == SK_PlugInAutoInstall::Live && c.live_reload;
+
+      if (ok)
+        status += live ? L"; loading it" : L"; it loads the next time the game starts";
+
+      auto& m = manager ();
+      std::scoped_lock lock (m.lock);
+
+      m.catalog_status [c.name] = status;
+
+      if (live)
+      {
+        m.live_installs.push_back (c.folder);
+        m.live_install_pending.store (true);
+      }
+
+      else if (ok && automatic)
+      {
+        SK_ImGui_CreateNotification (
+          "PlugIn.Install", SK_ImGui_Toast::Info,
+            SK_FormatString ("%ws was installed; it loads the next time the game starts",
+                               c.title.c_str ()).c_str (),
+              "Special K Plug-In Installed",
+                10000, SK_ImGui_Toast::UseDuration |
+                       SK_ImGui_Toast::ShowCaption |
+                       SK_ImGui_Toast::ShowTitle );
+      }
+    } ).detach ();
+  }
+
+  // When the plug-ins are first found: catalog plug-ins with "auto_install" that are
+  //   missing. True when one installed in this thread (it is then found again).
+  bool auto_install (manager_s& m)
+  {
+    bool installed_now = false;
+
+    for (const auto& c : m.catalog)
+    {
+      if (installed (m, c.name) || c.auto_install == SK_PlugInAutoInstall::None)
+        continue;
+
+      if (! auto_install_allowed (c))
+      {
+        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed, and the game's settings turn its automatic install off", c.name.c_str ());
+        continue;
+      }
+
+      if (c.auto_install == SK_PlugInAutoInstall::Boot)
+      {
+        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed; installing it before the game starts...", c.name.c_str ());
+
+        std::wstring status;
+
+        const bool ok =
+          SK_PlugInUpdate_InstallInto (c, c.folder, status);
+
+        m.catalog_status [c.name] = status;
+        installed_now            |= ok;
+      }
+
+      else
+      {
+        SK_LOGs0 ( __SK_SUBSYSTEM__, L"%ws is not installed; installing it in the background (%ws)",
+                     c.name.c_str (), c.auto_install == SK_PlugInAutoInstall::Live ? L"loads when done"
+                                                                                   : L"loads at the next start" );
+
+        install_in_background (m, c, true);
+      }
+    }
+
+    return installed_now;
+  }
+
+  // At the end of a frame, with the manager's lock held: "auto_install": "live" plug-ins
+  //   that finished installing
+  void load_live_installs (manager_s& m)
+  {
+    std::vector <std::wstring> folders;
+    std::swap (folders, m.live_installs);
+    m.live_install_pending.store (false);
+
+    for (const auto& folder : folders)
+    {
+      const size_t count = m.plugins.size ();
+
+      add_folder (m, folder, SK_PlugInFolder::Game);
+
+      if (m.plugins.size () == count)
+        continue;
+
+      settle    (m, count);
+      log_found (m.plugins [count]);
+
+      auto& p = m.plugins [count];
+
+      // Checked again from the installed plugin.json: the catalog's may be older
+      if (p.status != SK_PlugInStatus::NotLoaded)
+        continue;
+
+      if (! p.live_reload)
+      {
+        p.detail = L"Loads the next time the game starts";
+        continue;
+      }
+
+      load (p, SK_PLUGIN_INIT_BOOT | SK_PLUGIN_INIT_LATE);
+
+      // Its first frame has passed
+      if (p.status == SK_PlugInStatus::Loaded)
+        SK_PlugInUpdate_MarkWorking (p);
+    }
+  }
+
   // At the end of a frame, with the manager's lock held
   void reload (manager_s& m, SK_ManagedPlugIn& p)
   {
@@ -751,6 +956,49 @@ public:
   int getNumRequiredArgs (void) noexcept override { return 1; }
 };
 
+void
+SK_PlugInManager_AddCatalogEntry (const char* plugin_json)
+{
+  auto& m = manager ();
+
+  std::scoped_lock lock (m.lock);
+
+  // It installs into the game's config folder
+  const fs::path folder =
+    fs::path (SK_GetConfigPath ()) / L"PlugIns";
+
+  SK_ManagedPlugIn p;
+  std::wstring     error;
+
+  if (! parse_manifest (nlohmann::json::parse (plugin_json, nullptr, false), folder, SK_PlugInFolder::Game, p, error) ||
+        p.update_url.empty ())
+  {
+    SK_LOGs0 (__SK_SUBSYSTEM__, L"Catalog entry skipped: %ws", error.empty () ? L"no update address" : error.c_str ());
+    return;
+  }
+
+  p.folder = (folder / p.name).wstring ();
+  p.status = SK_PlugInStatus::Available;
+  p.detail = L"Not installed";
+
+  m.catalog.push_back (std::move (p));
+}
+
+void
+SK_PlugInManager_InstallFromCatalog (const std::wstring& name)
+{
+  auto& m = manager ();
+
+  std::scoped_lock lock (m.lock);
+
+  const auto it =
+    std::find_if (m.catalog.begin (), m.catalog.end (),
+      [&](const SK_ManagedPlugIn& c) { return _wcsicmp (c.name.c_str (), name.c_str ()) == 0; });
+
+  if (it != m.catalog.end ())
+    install_in_background (m, *it, false);
+}
+
 bool
 SK_PlugInManager_RequestReload (const std::wstring& name)
 {
@@ -797,10 +1045,13 @@ SK_PlugInManager_EndFrame (void)
     SK_PlugInUpdate_TakeLiveUpdate (live_update);
   }
 
-  if (! watch && live_update.empty () && ! m.reload_pending.load ())
+  if (! watch && live_update.empty () && ! m.reload_pending.load () && ! m.live_install_pending.load ())
     return;
 
   std::scoped_lock lock (m.lock);
+
+  if (m.live_install_pending.load ())
+    load_live_installs (m);
 
   std::vector <std::wstring> queue;
   std::swap (queue, m.reload_queue);
@@ -920,6 +1171,18 @@ SK_PlugInManager_LoadStage (SK_PlugInStage stage)
 
     find_plugins (m);
 
+    for (const auto& c : m.catalog)
+    {
+      if (! installed (m, c.name) && c.auto_install == SK_PlugInAutoInstall::None)
+        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed; the control panel offers it", c.name.c_str ());
+    }
+
+    if (auto_install (m))
+    {
+      m.plugins.clear ();
+      find_plugins (m);
+    }
+
     // A plug-in flagged after a game patch or a crash: maybe updated (then found
     //   again), maybe held back for this session
     if (SK_PlugInUpdate_RecoveryCheck (m.plugins))
@@ -998,7 +1261,25 @@ SK_PlugInManager_List (void)
 
   std::scoped_lock lock (m.lock);
 
-  return m.plugins;
+  std::vector <SK_ManagedPlugIn> list = m.plugins;
+
+  // Catalog plug-ins that have no installed copy
+  for (const auto& c : m.catalog)
+  {
+    const bool installed =
+      std::any_of (m.plugins.begin (), m.plugins.end (),
+        [&](const SK_ManagedPlugIn& p) { return _wcsicmp (p.name.c_str (), c.name.c_str ()) == 0; });
+
+    if (installed)
+      continue;
+
+    list.push_back (c);
+
+    if (const auto it = m.catalog_status.find (c.name); it != m.catalog_status.end ())
+      list.back ().detail = it->second;
+  }
+
+  return list;
 }
 
 void
@@ -1160,6 +1441,7 @@ SK_PlugInManager_StatusName (SK_PlugInStatus status)
     case SK_PlugInStatus::Unavailable:  return "Unavailable";
     case SK_PlugInStatus::Incompatible: return "Incompatible";
     case SK_PlugInStatus::HeldBack:     return "Held back";
+    case SK_PlugInStatus::Available:    return "Available";
     case SK_PlugInStatus::Failed:       return "Failed";
   }
 
