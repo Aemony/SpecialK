@@ -125,6 +125,13 @@ SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
    `build-info.json` and `ReleaseNotes.txt` (the branches merged, then
    Special K's changelog section and SKIF/SKIV changes since the previous
    installer release).
+
+   To ship another build of a commit that is already on the CDN, e.g. with a
+   newer SKIF or SKIV, enter a *build_label* such as `hotfix2` (letters,
+   digits, `-` and `_`). The build is then named
+   `FrostedK_<version>_<sha8>_hotfix2.exe` and released as
+   `frostedk-installer-<sha8>-hotfix2`. Without a label, the run stops before
+   building if that commit's installer is already on the CDN.
 2. **Publish Frosted K installer to CDN**
    ([`publish-cdn.yml`](.github/workflows/publish-cdn.yml)). Uploads that
    installer to `sk-data.special-k.info/repository/` and adds it to the
@@ -139,13 +146,17 @@ SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
    and refuses to upload `repository.json` if it changed during the run.
 
 Each entry is named after the DLL's version string, e.g.
-`26.11.26 (Frosted K 491bf1c7)`, so every build is its own entry. SKIF
-compares only the numbers, though, so it treats a Frosted K build and the
-official build of the same Special K version as the same version: someone on
-official 26.11.26 who switches to the Frosted K channel isn't offered
-Frosted K 26.11.26. They can run the installer from the release, or wait for
-the next Special K version. The same applies between two Frosted K builds of
-one version.
+`26.11.26 (Frosted K 491bf1c7)`, plus the build label if there is one
+(`26.11.26 (Frosted K 491bf1c7 hotfix2)`), so every build is its own entry.
+SKIF compares only the numbers of the name, so it treats every build of the
+same Special K version, Frosted K or official, as the same version. SKIF
+builds from SpecialKO/SKIF `69ff62d7` on tell them apart by the installer's
+SHA256: they record the SHA256 of the installer they run and offer another
+installer of the same version as an update, such as the next Frosted K build
+of 26.11.26, or the other channel's build after switching between Frosted K
+and an official channel. That needs an install SKIF made itself: after an
+installer was run by hand, SKIF only offers the next Special K version, or
+the other channel's build when switching channels.
 
 The fork's own *Builds* workflow does not run for `combined`, because pushes
 made by an Action never trigger other workflows.

@@ -10,17 +10,21 @@ name: Publish Frosted K installer to CDN
 # official channels (Discord, Website, Ancient) are never changed: this
 # workflow can't publish to them.
 #
+# Every build is its own entry, named after the DLL's version string plus the
+# build label, if the build has one: "26.11.26 (Frosted K 491bf1c7 hotfix2)".
+# SKIF tells builds of the same version apart by their installer's SHA256.
+#
 # Ported from SpecialKO/SpecialK-Releases' "Publish installer to CDN".
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'GitHub release to publish, e.g. frostedk-installer-491bf1c7 (blank = the newest installer release)'
+        description: 'GitHub release to publish, e.g. frostedk-installer-491bf1c7 or frostedk-installer-491bf1c7-hotfix2 (blank = the newest installer release)'
         required: false
         default: ''
       label:
-        description: 'Optional label after the version, e.g. TEST (new versions only)'
+        description: 'Optional note after the version in the description SKIF shows, e.g. TEST (new versions only)'
         required: false
         default: ''
       dry_run:
@@ -113,10 +117,18 @@ jobs:
 
           # The entry is named after the DLL's ProductVersion, e.g.
           # "26.11.26 (Frosted K 491bf1c7)", so SKIF matches it to the
-          # installed DLL and every build gets its own entry.
+          # installed DLL and every build gets its own entry. Another build of
+          # the same commit adds its label: "26.11.26 (Frosted K 491bf1c7 hotfix2)".
           version=$(jq -r '.product_version // ""' release/build-info.json | tr -d '\r')
           if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+\ \(.+\)$ ]]; then
             echo "::error::build-info.json of $TAG has no usable product_version ('$version')"; exit 1
+          fi
+          label=$(jq -r '.build_label // ""' release/build-info.json | tr -d '\r')
+          if [[ -n "$label" ]]; then
+            if [[ ! "$label" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+              echo "::error::build-info.json of $TAG has an unusable build_label ('$label')"; exit 1
+            fi
+            version="${version%)} $label)"
           fi
 
           sha=$(sha256sum "release/$file" | cut -d' ' -f1)

@@ -12,6 +12,11 @@ name: Build Frosted K installer
 # DLL-only Frosted K releases stay "latest"). "Publish Frosted K installer to
 # CDN" then lists it on the Frosted K update channel.
 #
+# Another build of a Special K commit that is already on the CDN (e.g. with a
+# newer SKIF or SKIV) needs a build label, such as "hotfix2": it is released
+# as frostedk-installer-<sha8>-<label>, so it gets its own installer name and
+# repository.json entry. SKIF tells the builds apart by the installer's SHA256.
+#
 # Ported from SpecialKO/SpecialK-Releases' "Build Special K installer".
 
 on:
@@ -21,6 +26,10 @@ on:
         description: 'Special K: branch, tag or full SHA of THIS repository'
         required: false
         default: combined
+      build_label:
+        description: 'Build label, needed to rebuild a Special K commit that is already on the CDN, e.g. hotfix2 (letters, digits, - and _)'
+        required: false
+        default: ''
       branch:
         description: 'Branch of the SpecialKO repos below (a repo field overrides it). pre-release matches the official Discord installer'
         type: choice
@@ -60,8 +69,11 @@ env:
   # Keep these in step with rebuild-combined.yml
   PRODUCT: Frosted K                 # DLL version string and release titles
   SLUG: FrostedK                     # file names
-  TAG_PREFIX: frostedk-installer     # release tags: frostedk-installer-<sha8>
+  TAG_PREFIX: frostedk-installer     # release tags: frostedk-installer-<sha8>[-<build label>]
   TARGET: combined
+  # Keep these in step with publish-cdn.yml: where it puts the installers
+  CDN_URL: https://sk-data.special-k.info
+  INSTALLER_DIR: repository
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -71,7 +83,9 @@ jobs:
     name: Resolve commits
     runs-on: ubuntu-latest
     outputs:
-      shas: ${{ steps.resolve.outputs.shas }}
+      shas:  ${{ steps.resolve.outputs.shas }}
+      label: ${{ steps.tag.outputs.label }}
+      tag:   ${{ steps.tag.outputs.tag }}
     steps:
       - name: Resolve refs
         id: resolve
@@ -127,6 +141,39 @@ jobs:
             '{SpecialK:$SpecialK, SKIF:$SKIF, SKIFsvc:$SKIFsvc, SKIV:$SKIV, XInput_HID:$XInput_HID, Installer:$Installer}')
           echo "shas=$shas" >> "$GITHUB_OUTPUT"
           jq . <<<"$shas"
+
+      # A release whose installer is already on the CDN must not be rebuilt
+      # under the same name: the publish workflow refuses to replace a
+      # published installer, and SKIF may have it cached.
+      - name: Pick the release tag
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHAS:     ${{ steps.resolve.outputs.shas }}
+          LABEL:    ${{ inputs.build_label }}
+        run: |
+          set -euo pipefail
+          label="${LABEL#"${LABEL%%[![:space:]]*}"}"; label="${label%"${label##*[![:space:]]}"}"
+          # No dots: SKIF reads every dot-separated part of an entry's name as a version number
+          if [[ -n "$label" && ! "$label" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+            echo "::error::The build label '$label' may only use letters, digits, - and _ (up to 32 characters)."; exit 1
+          fi
+          sha8=$(jq -r '.SpecialK[0:8]' <<<"$SHAS")
+          tag="$TAG_PREFIX-$sha8${label:+-$label}"
+
+          if assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null); then
+            exe=$(grep -E "^${SLUG}_.+\.exe$" <<<"$assets" | grep -v '_Offline\.exe$' | head -n 1 || true)
+            if [[ -n "$exe" ]] && curl -fsSI -o /dev/null "$CDN_URL/$INSTALLER_DIR/$exe?t=$(date +%s)"; then
+              echo "::error::$tag is already published to the CDN as $exe. Run again with a build label (e.g. hotfix) to make another build of this commit."; exit 1
+            fi
+            echo "Release $tag exists but isn't on the CDN; its assets will be replaced."
+          fi
+          {
+            echo "label=$label"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
 
   # ---------------------------------------------------------------------------
   # 2) Build every project/architecture combination in parallel
@@ -264,6 +311,8 @@ jobs:
       INNO_MIN_VERSION: '6.7.0'
       SHAS: ${{ needs.resolve.outputs.shas }}
       SK_SHA: ${{ fromJSON(needs.resolve.outputs.shas).SpecialK }}
+      BUILD_LABEL: ${{ needs.resolve.outputs.label }}
+      TAG: ${{ needs.resolve.outputs.tag }}
 
     steps:
       - name: Check out SpecialKO/Installer
@@ -372,7 +421,8 @@ jobs:
       # used where SpecialK.iss needs a number or a file name, and the official
       # file name SpecialK_<version>.exe would collide with the official
       # installer on the CDN and in SKIF's download folder. Patch the working
-      # copy: numeric VersionInfoVersion, FrostedK_<version>_<sha8> file name.
+      # copy: numeric VersionInfoVersion, FrostedK_<version>_<sha8>[_<label>]
+      # file name.
       - name: Adapt SpecialK.iss for ${{ env.PRODUCT }}
         id: iss
         shell: pwsh
@@ -383,6 +433,7 @@ jobs:
           $sha8  = $env:SK_SHA.Substring(0, 8)
           if ($product -notlike "*($env:PRODUCT $sha8)*") { throw "SpecialK64.dll reports '$product', which lacks the '$env:PRODUCT $sha8' stamp" }
           $base  = "$($env:SLUG)_$($num)_$sha8"
+          if ($env:BUILD_LABEL) { $base += "_$($env:BUILD_LABEL)" }
 
           $File = 'Installer\SpecialK.iss'
           $Text = [IO.File]::ReadAllText($File)
@@ -470,7 +521,7 @@ jobs:
           $svc    = Get-Ver "$src\Servlet\SKIFsvc64.exe"
           $skiv   = Get-Ver "$src\SKIV.exe"
           $xinput = Get-Ver "$src\XInput1_4.dll"
-          $tag    = "$($env:TAG_PREFIX)-$($env:SHA8)"
+          $tag    = $env:TAG
 
           $installer = Get-Item "Installer\Builds\$($env:BASE).exe" -ErrorAction SilentlyContinue
           if (-not $installer) { throw "Installer\Builds\$($env:BASE).exe was not produced" }
@@ -483,11 +534,12 @@ jobs:
 
           # Recorded on the release: the next build compares with these
           # versions, and "Publish Frosted K installer to CDN" reads
-          # product_version for the repository.json entry's name.
+          # product_version and build_label for the repository.json entry's name.
           $buildInfo = Join-Path $env:RUNNER_TEMP 'build-info.json'
           [ordered]@{
             product         = $env:PRODUCT
             product_version = $env:PRODUCT_VERSION
+            build_label     = [string]$env:BUILD_LABEL
             branch          = $env:BRANCH
             versions        = [ordered]@{ SpecialK = $sk; SKIF = $skif; SKIFsvc = $svc; SKIV = $skiv; XInput_HID = $xinput }
             commits         = $env:SHAS | ConvertFrom-Json
@@ -516,7 +568,8 @@ jobs:
           $global:LASTEXITCODE = 0
           if (-not $branches) { Write-Warning "No 'Merge branch ... into $($env:TARGET)' commits found at $($env:SHA8); is this really a $($env:TARGET) build?" }
 
-          $title = "$($env:PRODUCT) $sk ($($env:SHA8))"
+          $build = if ($env:BUILD_LABEL) { "$($env:SHA8) $($env:BUILD_LABEL)" } else { $env:SHA8 }
+          $title = "$($env:PRODUCT) $sk ($build)"
           $frosted = @("$title", ('-' * $title.Length),
             "Special K $sk with these changes on top, which are not (or not yet)",
             "part of official Special K builds:", "")

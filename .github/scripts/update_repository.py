@@ -17,8 +17,10 @@ channel an older version than it already has.
 Frosted K changes (this copy lives on Aemony/SpecialK's automation branch):
 
   * A version name may carry text after the number, e.g.
-    "26.11.26 (Frosted K 491bf1c7)", which is exactly the ProductVersion of a
-    Frosted K DLL. SKIF compares only the leading digits of each part.
+    "26.11.26 (Frosted K 491bf1c7)", the ProductVersion of a Frosted K DLL
+    (plus a build label for another build of the same commit). SKIF compares
+    only the leading digits of each part, and tells builds of the same
+    version apart by the installer's SHA256.
   * Several builds of the same Special K version are different entries, so a
     channel may move to another build of the same version; only moving it to
     an older version is refused.
