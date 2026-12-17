@@ -126,6 +126,7 @@ SK_GetCurrentGameID (void) noexcept
           { L"watch_dogs.exe",                         SK_GAME_ID::WatchDogs                    },
           { L"WatchDogs2.exe",                         SK_GAME_ID::WatchDogs2                   },
           { L"NieRAutomata.exe",                       SK_GAME_ID::NieRAutomata                 },
+          { L"NieRAutomataCompat.exe",                 SK_GAME_ID::NieRAutomata                 }, // Windows 7 compatible executable
           { L"Warframe.x64.exe",                       SK_GAME_ID::Warframe_x64                 },
           { L"LEGOLCUR_DX11.exe",                      SK_GAME_ID::LEGOCityUndercover           },
           { L"Sacred.exe",                             SK_GAME_ID::Sacred                       },
@@ -2948,7 +2949,6 @@ auto DeclKeybind =
         config.render.dxgi.scaling_mode         = DXGI_MODE_SCALING_UNSPECIFIED;
         config.render.dxgi.fake_fullscreen_mode = true;
         config.window.background_render         = true;
-        config.render.dxgi.hide_hdr_support     = true;
 
         // Prevent VRR disable when game plays cutscenes
         config.render.framerate.sync_interval_clamp  =     1;
