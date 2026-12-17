@@ -1,4 +1,4 @@
-name: '1. Rebuild Frosted K'
+name: Rebuild Frosted K
 
 on:
   schedule:
