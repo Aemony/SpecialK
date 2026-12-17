@@ -164,7 +164,7 @@ jobs:
             Write-Host "::warning::FileDescription $Old not found in $File; left as is."
           }
 
-      - uses: Trass3r/setup-cpp@9ebbd99e42159205473b604aa6c8013351f8ac63  # C++ problem matchers, node24 (no tag yet)
+      - uses: SpecialKO/GA-setup-cpp-n24@master
       - uses: microsoft/setup-msbuild@v3
 
       - name: Build combined (${{ matrix.platform }})
