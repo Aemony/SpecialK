@@ -204,7 +204,7 @@ jobs:
 
     steps:
       - name: Check out ${{ matrix.repo || github.repository }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ matrix.repo || github.repository }}
           ref: ${{ fromJSON(needs.resolve.outputs.shas)[matrix.name] }}
@@ -244,9 +244,9 @@ jobs:
             Write-Host "::warning::FileDescription $Old not found in $File; left as is."
           }
 
-      - uses: SpecialKO/GA-setup-cpp-n20@master
+      - uses: Trass3r/setup-cpp@9ebbd99e42159205473b604aa6c8013351f8ac63  # C++ problem matchers, node24 (no tag yet)
 
-      - uses: microsoft/setup-msbuild@v2
+      - uses: microsoft/setup-msbuild@v3
         with:
           vs-version: '[17.0,18.0)'
 
@@ -284,14 +284,14 @@ jobs:
             else { Write-Warning "Debug symbols not found: $pdb" }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.name }}-${{ matrix.platform }}
           path: ${{ runner.temp }}/stage/bin/*
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.symbols != ''
         with:
           name: symbols-${{ matrix.name }}-${{ matrix.platform }}
@@ -316,7 +316,7 @@ jobs:
 
     steps:
       - name: Check out SpecialKO/Installer
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: SpecialKO/Installer
           ref: ${{ fromJSON(needs.resolve.outputs.shas).Installer }}
@@ -325,7 +325,7 @@ jobs:
       # CHANGELOG.txt for the release notes, plus enough history to list the
       # branches merged into combined (no file contents beyond CHANGELOG.txt)
       - name: Check out Frosted K's CHANGELOG.txt and history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ fromJSON(needs.resolve.outputs.shas).SpecialK }}
           path: SpecialK
@@ -335,7 +335,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Check out SKIF's CHANGELOG.txt
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: SpecialKO/SKIF
           ref: ${{ fromJSON(needs.resolve.outputs.shas).SKIF }}
@@ -344,7 +344,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Check out SKIV's CHANGELOG.txt
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: SpecialKO/SKIV
           ref: ${{ fromJSON(needs.resolve.outputs.shas).SKIV }}
@@ -354,19 +354,19 @@ jobs:
 
       # This branch, for .github/scripts
       - name: Check out workflow scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: automation
 
       - name: Download build outputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: bin-*
           path: artifacts/bin
           merge-multiple: true
 
       - name: Download debug symbols
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: symbols-*
           path: artifacts/symbols
@@ -654,7 +654,7 @@ jobs:
           "build_info=$buildInfo"            >> $env:GITHUB_OUTPUT
 
       - name: Upload installer as workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.iss.outputs.base }}_installer
           path: ${{ steps.meta.outputs.installer }}

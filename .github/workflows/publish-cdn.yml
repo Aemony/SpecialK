@@ -84,7 +84,7 @@ jobs:
       SPACE_REGION:          ${{ secrets.DO_SPACE_REGION }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check inputs and secrets
         id: inputs
@@ -191,7 +191,7 @@ jobs:
           echo "Downloaded $(stat -c %s repository.current.json) bytes (ETag $(jq -r '.ETag' <<<"$head"))"
 
       - name: Keep a backup of the current repository.json
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: repository.json-before-${{ steps.release.outputs.tag }}-run${{ github.run_number }}
           path: repository.current.json

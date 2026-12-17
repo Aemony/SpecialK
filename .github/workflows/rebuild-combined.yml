@@ -34,7 +34,7 @@ jobs:
       url:     ${{ steps.release.outputs.url }}
       rebuilt: ${{ steps.rebuild.outcome == 'success' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: automation
           fetch-depth: 0
@@ -52,7 +52,7 @@ jobs:
       - name: Check whether these inputs were already built
         id: seen
         if: ${{ !inputs.force }}
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/inputs.txt
           key: ${{ steps.fp.outputs.key }}
@@ -73,7 +73,7 @@ jobs:
       # instead of every hour. A change to any input (or a forced run) retries.
       - name: Remember these inputs
         if: always() && steps.seen.outputs.cache-hit != 'true' && steps.rebuild.outcome != 'skipped'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/inputs.txt
           key: ${{ steps.fp.outputs.key }}
@@ -123,7 +123,7 @@ jobs:
       matrix:
         platform: [x64, Win32]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.rebuild.outputs.sha }}
 
@@ -164,20 +164,20 @@ jobs:
             Write-Host "::warning::FileDescription $Old not found in $File; left as is."
           }
 
-      - uses: SpecialKO/GA-setup-cpp-n20@master
-      - uses: microsoft/setup-msbuild@v2
+      - uses: Trass3r/setup-cpp@9ebbd99e42159205473b604aa6c8013351f8ac63  # C++ problem matchers, node24 (no tag yet)
+      - uses: microsoft/setup-msbuild@v3
 
       - name: Build combined (${{ matrix.platform }})
         run: msbuild SpecialK.sln -p:Configuration="Release" -p:Platform="${{ matrix.platform }}" -m
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.platform }}
           path: ~\Documents\My Mods\SpecialK\*.dll
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: symbols-${{ matrix.platform }}
           path: ~\Documents\My Mods\SpecialK\*.pdb
@@ -193,13 +193,13 @@ jobs:
       version:     ${{ steps.prep.outputs.version }}
       has_symbols: ${{ steps.prep.outputs.has_symbols }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: build-*
           path: Builds
           merge-multiple: true
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: symbols-*
           path: Symbols
@@ -218,13 +218,13 @@ jobs:
           "version=$Version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding UTF8 -Append
           "has_symbols=$($HasSymbols.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding UTF8 -Append
 
-      - uses: actions/upload-artifact/merge@v4
+      - uses: actions/upload-artifact/merge@v7
         with:
           name: ${{ steps.prep.outputs.name }}
           pattern: build-*
           delete-merged: true
 
-      - uses: actions/upload-artifact/merge@v4
+      - uses: actions/upload-artifact/merge@v7
         if: steps.prep.outputs.has_symbols == 'true'
         with:
           name: ${{ steps.prep.outputs.name }}_debug_symbols
@@ -243,17 +243,17 @@ jobs:
       VERSION:  ${{ needs.merge.outputs.version }}
     steps:
       # Enough history to walk combined's merge commits back to upstream.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.rebuild.outputs.sha }}
           fetch-depth: 200
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.merge.outputs.name }}
           path: ${{ runner.temp }}/dll
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: needs.merge.outputs.has_symbols == 'true'
         with:
           name: ${{ needs.merge.outputs.name }}_debug_symbols
