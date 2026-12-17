@@ -1,7 +1,7 @@
-name: Build Frosted K installer
+name: '2. Build Frosted K installer'
 
 # Builds a full Special K installer whose Special K is Frosted K: this
-# repository's "combined" branch, stamped exactly like "Rebuild Frosted K"
+# repository's "combined" branch, stamped exactly like "1. Rebuild Frosted K"
 # stamps its DLLs. SKIF, SKIFsvc, SKIV, XInput_HID and the installer script
 # come from SpecialKO, as in the official installer.
 #
@@ -9,8 +9,8 @@ name: Build Frosted K installer
 #
 # The result is published to this repository's Releases as
 # frostedk-installer-<sha8> (never marked as the latest release, so the
-# DLL-only Frosted K releases stay "latest"). "Publish Frosted K installer to
-# CDN" then lists it on the Frosted K update channels.
+# DLL-only Frosted K releases stay "latest"). "3. Publish Frosted K installer
+# to CDN" then lists it on the Frosted K update channels.
 #
 # Another build of a Special K commit that is already on the CDN (e.g. with a
 # newer SKIF or SKIV) needs a build label, such as "hotfix2": it is released
@@ -533,7 +533,7 @@ jobs:
           } else { $symZip = '' }
 
           # Recorded on the release: the next build compares with these
-          # versions, and "Publish Frosted K installer to CDN" reads
+          # versions, and "3. Publish Frosted K installer to CDN" reads
           # product_version and build_label for the repository.json entry's name.
           $buildInfo = Join-Path $env:RUNNER_TEMP 'build-info.json'
           [ordered]@{
@@ -579,7 +579,7 @@ jobs:
           # Release notes for SKIF's updater: Frosted K's changes, then this
           # version's section of CHANGELOG.txt plus every SKIF/SKIV section
           # since the previous release, attached as ReleaseNotes.txt so
-          # "Publish Frosted K installer to CDN" uses exactly these notes.
+          # "3. Publish Frosted K installer to CDN" uses exactly these notes.
           $notesAsset   = Join-Path $env:RUNNER_TEMP 'ReleaseNotes.txt'
           $upstreamNotes = Join-Path $env:RUNNER_TEMP 'upstream-notes.txt'
           $notesSummary = Join-Path $env:RUNNER_TEMP 'notes-summary.md'
@@ -637,7 +637,7 @@ jobs:
           **Other components built from:**
           $($commits -join "`n")
 
-          Publish it to the $($env:PRODUCT) update channels (nightly builds or stale) with *Actions → Publish Frosted K installer to CDN* (tag ``$tag``).
+          Publish it to the $($env:PRODUCT) update channels (nightly builds or stale) with *Actions → 3. Publish Frosted K installer to CDN* (tag ``$tag``).
 
           Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           "@
