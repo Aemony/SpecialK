@@ -1,10 +1,10 @@
-name: Publish Frosted K installer to CDN
+name: Publish Frosted K Installer to CDN
 
-# Publishes an installer made by "Build Frosted K installer" to the CDN, and
+# Publishes an installer made by "Build Frosted K Installer" to the CDN, and
 # lists it in SKIF's repository.json on the Frosted K update channels only:
 # nightly builds, and stale (updated now and then).
 #
-#   1. Run "Build Frosted K installer" and test the installer it releases.
+#   1. Run "Build Frosted K Installer" and test the installer it releases.
 #   2. Run this workflow with that release's tag (blank = the newest one) and
 #      pick the channels.
 #
@@ -125,11 +125,11 @@ jobs:
           if [[ -z "$TAG" ]]; then
             TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName,createdAt \
                     --jq "[.[] | select(.tagName | startswith(\"$TAG_PREFIX-\"))] | sort_by(.createdAt) | last | .tagName // \"\"")
-            [[ -n "$TAG" ]] || { echo "::error::No $TAG_PREFIX-* release found. Run \"Build Frosted K installer\" first."; exit 1; }
+            [[ -n "$TAG" ]] || { echo "::error::No $TAG_PREFIX-* release found. Run \"Build Frosted K Installer\" first."; exit 1; }
             echo "Newest installer release: $TAG"
           fi
           if [[ "$TAG" != "$TAG_PREFIX-"* ]]; then
-            echo "::error::'$TAG' is not a $TAG_PREFIX-* release made by \"Build Frosted K installer\"."; exit 1
+            echo "::error::'$TAG' is not a $TAG_PREFIX-* release made by \"Build Frosted K Installer\"."; exit 1
           fi
 
           mkdir -p release

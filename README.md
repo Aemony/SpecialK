@@ -120,7 +120,7 @@ SKIF's updater on its own channels:
 SKIF stores a channel's name in the registry, so a name must never change once
 something was published to it; the description can.
 
-1. **Build Frosted K installer**
+1. **Build Frosted K Installer**
    ([`build-installer.yml`](.github/workflows/build-installer.yml)). Builds
    `combined` (or the branch, tag or commit in *specialk_ref*) with the same
    Frosted K stamp as above, plus SKIF, SKIFsvc, SKIV and XInput_HID from
@@ -140,7 +140,7 @@ something was published to it; the description can.
    `FrostedK_<version>_<sha8>_hotfix2.exe` and released as
    `frostedk-installer-<sha8>-hotfix2`. Without a label, the run stops before
    building if that commit's installer is already on the CDN.
-2. **Publish Frosted K installer to CDN**
+2. **Publish Frosted K Installer to CDN**
    ([`publish-cdn.yml`](.github/workflows/publish-cdn.yml)). Uploads that
    installer to `sk-data.special-k.info/repository/` and adds it to the
    shared `repository.json`, on the Frosted K channels ticked: *nightly*
