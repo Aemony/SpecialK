@@ -1,7 +1,7 @@
 name: Build Frosted K installer
 
 # Builds a full Special K installer whose Special K is Frosted K: this
-# repository's "combined" branch, stamped exactly like "Rebuild Frosted K"
+# repository's "combined" branch, stamped exactly like "Build Frosted K"
 # stamps its DLLs. SKIF, SKIFsvc, SKIV, XInput_HID and the installer script
 # come from SpecialKO, as in the official installer.
 #

@@ -1,4 +1,4 @@
-name: Rebuild Frosted K
+name: Build Frosted K
 
 on:
   schedule:
