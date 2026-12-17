@@ -1,14 +1,18 @@
 name: Publish Frosted K installer to CDN
 
 # Publishes an installer made by "Build Frosted K installer" to the CDN, and
-# lists it in SKIF's repository.json on the Frosted K update channel only.
+# lists it in SKIF's repository.json on the Frosted K update channels only:
+# nightly builds, and stale (updated now and then).
 #
 #   1. Run "Build Frosted K installer" and test the installer it releases.
-#   2. Run this workflow with that release's tag (blank = the newest one).
+#   2. Run this workflow with that release's tag (blank = the newest one) and
+#      pick the channels.
 #
-# The first publish also adds the channel itself to repository.json. The
-# official channels (Discord, Website, Ancient) are never changed: this
-# workflow can't publish to them.
+# Running it again for an already-published build only adds the newly picked
+# channels to it (e.g. promote a nightly build to stale). The first publish to
+# a channel also adds the channel itself to repository.json. The official
+# channels (Discord, Website, Ancient) are never changed: this workflow can't
+# publish to them.
 #
 # Every build is its own entry, named after the DLL's version string plus the
 # build label, if the build has one: "26.11.26 (Frosted K 491bf1c7 hotfix2)".
@@ -23,6 +27,14 @@ on:
         description: 'GitHub release to publish, e.g. frostedk-installer-491bf1c7 or frostedk-installer-491bf1c7-hotfix2 (blank = the newest installer release)'
         required: false
         default: ''
+      nightly:
+        description: 'Frosted K (Claude K; nightly builds) channel'
+        type: boolean
+        default: true
+      stale:
+        description: 'Frosted K (Claude K; stale) channel'
+        type: boolean
+        default: false
       label:
         description: 'Optional note after the version in the description SKIF shows, e.g. TEST (new versions only)'
         required: false
@@ -40,10 +52,13 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The update channel: Name is what SKIF stores in the registry and matches
-  # versions against; Description is what SKIF shows in its channel list.
-  CHANNEL_NAME: Frosted K
-  CHANNEL_DESCRIPTION: 'Frosted K (Claude K; stale)'
+  # The update channels: Name is what SKIF stores in the registry and matches
+  # versions against, so it must never change once published; Description is
+  # what SKIF shows in its channel list. Keep the inputs above in step.
+  STALE_NAME: Frosted K
+  STALE_DESCRIPTION: 'Frosted K (Claude K; stale)'
+  NIGHTLY_NAME: Frosted K Nightly
+  NIGHTLY_DESCRIPTION: 'Frosted K (Claude K; nightly builds)'
   TAG_PREFIX: frostedk-installer
   SLUG: FrostedK
 
@@ -71,11 +86,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check secrets
+      - name: Check inputs and secrets
         id: inputs
         shell: bash
+        env:
+          NIGHTLY: ${{ inputs.nightly }}
+          STALE:   ${{ inputs.stale }}
         run: |
           set -euo pipefail
+          channels=(); descriptions=()
+          [[ "$NIGHTLY" == true ]] && { channels+=("$NIGHTLY_NAME"); descriptions+=("$NIGHTLY_DESCRIPTION"); }
+          [[ "$STALE"   == true ]] && { channels+=("$STALE_NAME");   descriptions+=("$STALE_DESCRIPTION"); }
+          if (( ${#channels[@]} == 0 )); then
+            echo "::error::Pick at least one channel (nightly or stale)."; exit 1
+          fi
+          echo "channels=$(IFS=,; echo "${channels[*]}")" >> "$GITHUB_OUTPUT"
+          descs="${descriptions[0]}"; (( ${#descriptions[@]} > 1 )) && descs+=" and ${descriptions[1]}"
+          echo "descriptions=$descs" >> "$GITHUB_OUTPUT"
+
           missing=()
           [[ -n "$AWS_ACCESS_KEY_ID"     ]] || missing+=(DO_ACCESS_KEY)
           [[ -n "$AWS_SECRET_ACCESS_KEY" ]] || missing+=(DO_SECRET_KEY)
@@ -199,6 +227,7 @@ jobs:
         shell: bash
         env:
           VERSION:  ${{ steps.release.outputs.version }}
+          CHANNELS: ${{ steps.inputs.outputs.channels }}
           URL:      ${{ steps.release.outputs.installer_url }}
           SHA:      ${{ steps.release.outputs.sha256 }}
           NOTES:    ${{ steps.release.outputs.notes }}
@@ -214,16 +243,18 @@ jobs:
           [[ -n "$NOTES" ]] && args+=(--notes-file "$NOTES")
           python3 -I .github/scripts/update_repository.py \
             --input repository.current.json --output repository.new.json \
-            --version "$VERSION" --channels "$CHANNEL_NAME" --channel-description "$CHANNEL_DESCRIPTION" \
+            --version "$VERSION" --channels "$CHANNELS" \
+            --new-channel "$NIGHTLY_NAME=$NIGHTLY_DESCRIPTION" --new-channel "$STALE_NAME=$STALE_DESCRIPTION" \
             --installer-url "$URL" --sha256 "$SHA" --description "$description" \
             --summary summary.md --github-output "$GITHUB_OUTPUT" "${args[@]}"
 
-          # Belt and braces: nothing but the Frosted K channel may change
+          # Belt and braces: every channel not picked must list the same entries,
+          # unchanged but for a picked channel added to them (a promotion)
           if [[ -f repository.new.json ]]; then
-            for c in $(jq -r '.Main.Branches[].Name | select(. != env.CHANNEL_NAME) | @base64' repository.current.json); do
+            for c in $(jq -r --arg picked "$CHANNELS" '($picked | split(",")) as $p | .Main.Branches[].Name | select(. as $n | $p | index($n) | not) | @base64' repository.current.json); do
               name=$(base64 -d <<<"$c")
-              before=$(jq -c --arg c "$name" '[.Main.Versions[] | select(.Branches | index($c))]' repository.current.json)
-              after=$(jq -c --arg c "$name" '[.Main.Versions[] | select(.Branches | index($c))]' repository.new.json)
+              before=$(jq -c --arg c "$name" '[.Main.Versions[] | select(.Branches | index($c)) | del(.Branches)]' repository.current.json)
+              after=$(jq -c --arg c "$name" '[.Main.Versions[] | select(.Branches | index($c)) | del(.Branches)]' repository.new.json)
               if [[ "$before" != "$after" ]]; then echo "::error::The change would alter the $name channel; refusing."; exit 1; fi
             done
           fi
@@ -274,23 +305,29 @@ jobs:
         shell: bash
         env:
           VERSION:  ${{ steps.release.outputs.version }}
+          CHANNELS: ${{ steps.inputs.outputs.channels }}
+          DESCRIPTIONS: ${{ steps.inputs.outputs.descriptions }}
           URL:      ${{ steps.release.outputs.installer_url }}
           SHA:      ${{ steps.release.outputs.sha256 }}
         run: |
           set -euo pipefail
+          IFS=, read -r -a channels <<<"$CHANNELS"
+          top_of() { jq -r --arg c "$1" '[.Main.Versions[] | select(.Branches | index($c))][0].Name // ""' check.json; }
+          offered() { local c; for c in "${channels[@]}"; do [[ "$(top_of "$c")" == "$VERSION" ]] || return 1; done; }
           # Fetch the way SKIF does (?t=<time> bypasses the CDN cache)
           for attempt in 1 2 3 4 5 6; do
-            curl -fsS "$CDN_URL/$REPOSITORY_KEY?t=$(date +%s)" -o check.json && \
-              jq -e --arg v "$VERSION" '.Main.Versions[] | select(.Name == $v)' check.json > /dev/null && break
+            curl -fsS "$CDN_URL/$REPOSITORY_KEY?t=$(date +%s)" -o check.json && offered && break
             echo "Not visible yet (attempt $attempt); retrying in 10s..."; sleep 10
           done
-          jq -e --arg c "$CHANNEL_NAME" '.Main.Branches[] | select(.Name == $c)' check.json > /dev/null || {
-            echo "::error::The $CHANNEL_NAME channel is not listed in repository.json"; exit 1; }
-          top=$(jq -r --arg c "$CHANNEL_NAME" '[.Main.Versions[] | select(.Branches | index($c))][0].Name' check.json)
-          if [[ "$top" != "$VERSION" ]]; then echo "::error::$CHANNEL_NAME offers $top, expected $VERSION"; exit 1; fi
-          echo "$CHANNEL_NAME → $top"
+          for c in "${channels[@]}"; do
+            jq -e --arg c "$c" '.Main.Branches[] | select(.Name == $c)' check.json > /dev/null || {
+              echo "::error::The $c channel is not listed in repository.json"; exit 1; }
+            top=$(top_of "$c")
+            if [[ "$top" != "$VERSION" ]]; then echo "::error::$c offers $top, expected $VERSION"; exit 1; fi
+            echo "$c → $top"
+          done
           curl -fsS "$URL?t=$(date +%s)" -o check.exe
           got=$(sha256sum check.exe | cut -d' ' -f1)
           if [[ "$got" != "$SHA" ]]; then echo "::error::Installer on the CDN has sha256 $got, expected $SHA"; exit 1; fi
           echo "Installer download verified ($URL)"
-          printf '\n**Published.** %s now offers %s.\n' "$CHANNEL_DESCRIPTION" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n**Published.** %s is now offered on %s.\n' "$VERSION" "$DESCRIPTIONS" >> "$GITHUB_STEP_SUMMARY"

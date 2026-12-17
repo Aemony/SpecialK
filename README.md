@@ -105,12 +105,20 @@ The tags keep each released `combined` commit available, even after `combined`
 itself has been rebuilt. Delete old releases and their tags whenever you like.
 Releases tagged `combined-<sha8>` are from before the Frosted K name.
 
-## Full installer and the SKIF update channel
+## Full installer and the SKIF update channels
 
 Two manual workflows, ported from
 [SpecialKO/SpecialK-Releases](https://github.com/SpecialKO/SpecialK-Releases),
 turn a build of `combined` into a full Special K installer and offer it in
-SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
+SKIF's updater on its own channels:
+
+| Channel (shown in SKIF)                   | Name in `repository.json` | Gets                     |
+|-------------------------------------------|---------------------------|--------------------------|
+| **Frosted K (Claude K; nightly builds)**  | `Frosted K Nightly`       | every build you publish  |
+| **Frosted K (Claude K; stale)**           | `Frosted K`               | builds you promote to it |
+
+SKIF stores a channel's name in the registry, so a name must never change once
+something was published to it; the description can.
 
 1. **Build Frosted K installer**
    ([`build-installer.yml`](.github/workflows/build-installer.yml)). Builds
@@ -135,14 +143,17 @@ SKIF's updater on its own channel, **Frosted K (Claude K; stale)**.
 2. **Publish Frosted K installer to CDN**
    ([`publish-cdn.yml`](.github/workflows/publish-cdn.yml)). Uploads that
    installer to `sk-data.special-k.info/repository/` and adds it to the
-   shared `repository.json`, on the `Frosted K` channel only. The first
-   publish also adds the channel. *Dry run* is ticked by default; untick it
-   to actually publish. Leave *tag* blank for the newest installer release.
+   shared `repository.json`, on the Frosted K channels ticked: *nightly*
+   (ticked by default) and *stale*. Running it again for a published build
+   only adds the newly ticked channels, e.g. to promote a nightly build to
+   stale. The first publish to a channel also adds the channel. *Dry run* is
+   ticked by default; untick it to actually publish. Leave *tag* blank for
+   the newest installer release.
 
    It needs the `DO_ACCESS_KEY`, `DO_SECRET_KEY`, `DO_SPACE_NAME` and
    `DO_SPACE_REGION` secrets (repository or `cdn` environment), the same as
-   SpecialK-Releases uses. The workflow refuses any change to another
-   channel's entries, refuses to overwrite an installer already on the CDN,
+   SpecialK-Releases uses. The workflow refuses any change to the entries of
+   a channel that isn't ticked, refuses to overwrite an installer already on the CDN,
    and refuses to upload `repository.json` if it changed during the run.
 
 Each entry is named after the DLL's version string, e.g.

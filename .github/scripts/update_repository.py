@@ -24,8 +24,9 @@ Frosted K changes (this copy lives on Aemony/SpecialK's automation branch):
   * Several builds of the same Special K version are different entries, so a
     channel may move to another build of the same version; only moving it to
     an older version is refused.
-  * --channel-description adds the channel to "Main" -> "Branches" when
-    repository.json doesn't define it yet. Other channels are never touched.
+  * --new-channel NAME=DESCRIPTION adds a channel to "Main" -> "Branches"
+    the first time a version is published to it. Other channels are never
+    touched.
 
 Exit codes: 0 = written (or nothing to do, see --github-output), 1 = refused.
 """
@@ -83,8 +84,8 @@ def main():
     ap.add_argument("--output", required=True)
     ap.add_argument("--version", required=True)
     ap.add_argument("--channels", required=True, help="Comma-separated, e.g. Discord,Website")
-    ap.add_argument("--channel-description",
-                    help="Add the (single) channel to Main.Branches with this description if it is missing")
+    ap.add_argument("--new-channel", action="append", default=[], metavar="NAME=DESCRIPTION",
+                    help="Add this channel to Main.Branches if it is published to and missing (repeatable)")
     ap.add_argument("--installer-url", required=True)
     ap.add_argument("--sha256", required=True)
     ap.add_argument("--description", required=True)
@@ -102,6 +103,12 @@ def main():
     channels = order_channels({c.strip() for c in a.channels.split(",") if c.strip()})
     if not channels:
         fail("No update channel selected")
+    definitions = {}
+    for d in a.new_channel:
+        name, sep, description = d.partition("=")
+        if not sep or not name.strip() or not description.strip():
+            fail(f"--new-channel needs NAME=DESCRIPTION, got '{d}'")
+        definitions[name.strip()] = description.strip()
 
     raw = open(a.input, "rb").read()
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -120,11 +127,13 @@ def main():
     original_text = text
 
     unknown = [c for c in channels if c not in known_channels]
-    if unknown and not (a.channel_description and len(channels) == 1):
-        fail(f"Unknown channel(s) {unknown}; repository.json defines {known_channels}")
-    if unknown:
+    undefined = [c for c in unknown if c not in definitions]
+    if undefined:
+        fail(f"Unknown channel(s) {undefined}; repository.json defines {known_channels}")
+    # In the order they were defined, so the channel list in SKIF does not depend on which is published first
+    for name in [n for n in definitions if n in unknown]:
         # ---- New channel: append it to "Main" -> "Branches" -----------------
-        new_branch = {"Name": channels[0], "Description": a.channel_description.strip()}
+        new_branch = {"Name": name, "Description": definitions[name]}
         expected["Main"]["Branches"].append(new_branch)
         vpos = text.find('"Versions"')
         bm = re.search(r'"Branches"\s*:\s*\[', text)
