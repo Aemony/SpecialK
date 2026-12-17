@@ -22,6 +22,7 @@
 **/
 
 #include <SpecialK/stdafx.h>
+#include <SpecialK/plugin/plugin_api.h>
 #include <SpecialK/resource.h>
 
 #ifdef  __SK_SUBSYSTEM__
@@ -58,6 +59,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <json/json.hpp>
+#include <SpecialK/plugin/plugin_manager.h>
 
 
 #ifdef _WIN64
@@ -631,13 +633,20 @@ extern void BasicInit (void);
   for (auto& init_fn : plugin_mgr->init_fns)
              init_fn ();
 
+  // Plug-ins (plugin.json) that patch start-up code
+  SK_PlugInManager_LoadStage (SK_PlugInStage::Boot);
+
   // Legacy plugin init for plugins that do not register a callback fn
   switch (SK_GetCurrentGameID ())
   {
 #ifdef _WIN64
     case SK_GAME_ID::NieRAutomata:
-      SK_FAR_InitPlugin ();
-      break;
+    {
+      // The external FAR plug-in replaces the built-in one
+      extern bool SK_Import_HasPlugIn (const wchar_t* wszFileName);
+      if (! SK_Import_HasPlugIn (L"FAR64.dll") && ! SK_PlugInManager_HasDLL (L"FAR64.dll"))
+        SK_FAR_InitPlugin ();
+    } break;
 
     case SK_GAME_ID::BlueReflection:
       SK_IT_InitPlugin ();
@@ -3505,6 +3514,9 @@ SK_FrameCallback ( SK_RenderBackend& rb,
       SK_RunLHIfBitness ( 64, SK_LoadLateImports64 (),
                               SK_LoadLateImports32 () );
 
+      // Plug-ins (plugin.json) of every stage not loaded yet
+      SK_PlugInManager_LoadStage (SK_PlugInStage::Late);
+
       if (ReadAcquire64 (&SK_SteamAPI_CallbackRunCount) < 1)
       {
         // Steam Init: Better late than never
@@ -4791,6 +4803,13 @@ SK_EndBufferSwap (HRESULT hr, IUnknown* device, SK_TLS* pTLS)
   {
     end_frame_fn ();
   }
+
+  // External plug-ins (plug-in API): once per present.  Not through
+  //   end_frame_fns, which SK_D3D11_EndFrame and SK_D3D12_EndFrame run again.
+  SK_PlugInAPI_EndFrame ();
+
+  // Plug-in reloads happen here, between two frames
+  SK_PlugInManager_EndFrame ();
 
 
   auto _FrameTick = [&](bool bWait = true) -> void
