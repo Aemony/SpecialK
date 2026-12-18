@@ -347,6 +347,7 @@ SK_GetCurrentGameID (void) noexcept
           { L"Timberborn.exe",                         SK_GAME_ID::Timberborn                   },
           { L"CONTROLResonant.exe",                    SK_GAME_ID::CONTROL_Resonant             },
           { L"helldivers2.exe",                        SK_GAME_ID::Helldivers2                  },
+          { L"EDF41.exe",                              SK_GAME_ID::EarthDefenseForce41          },
           { L"iw7_ship.exe",                           SK_GAME_ID::CallOfDuty_InfiniteWarfare   }
         };
 
