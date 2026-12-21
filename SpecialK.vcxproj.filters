@@ -567,9 +567,6 @@
     <ClInclude Include="include\SpecialK\widgets\widget.h">
       <Filter>Header Files\ImGui\Widgets</Filter>
     </ClInclude>
-    <ClInclude Include="include\SpecialK\plugin\nier.h">
-      <Filter>Header Files\Plugins</Filter>
-    </ClInclude>
     <ClInclude Include="include\SpecialK\update\archive.h">
       <Filter>Header Files\Update</Filter>
     </ClInclude>
