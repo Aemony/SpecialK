@@ -31,6 +31,7 @@
 
 // For SK_D3D9_TriggerReset .... (should probably be in SK_RenderBackend_v{2|3+})
 #include <SpecialK/render/d3d9/d3d9_backend.h>
+#include <SpecialK/input/core_window.h>
 #include <SpecialK/render/dxgi/dxgi_util.h>
 
 #include <dwmapi.h>
@@ -5656,10 +5657,11 @@ HWND
 WINAPI
 SK_GetForegroundWindow (void)
 {
-  return
+  return SK_CoreWindow_ResolveForeground (
     GetForegroundWindow_Original != nullptr ?
     GetForegroundWindow_Original ()         :
-    GetForegroundWindow          ();
+    GetForegroundWindow          ()
+  );
 }
 
 HWND
@@ -6604,7 +6606,7 @@ SK_DetourWindowProc ( _In_  HWND   hWnd,
       {
         SK_LOGi0 (L"(?) Active window destroyed, our chicken has no head!");
 
-        if (GetAncestor (hWnd, GA_ROOTOWNER) == game_window.hWnd)
+        if (SK_CoreWindow_GetAncestor (hWnd, GA_ROOTOWNER) == game_window.hWnd)
         {
           SK_Win32_DestroyBackgroundWindow ();
 
@@ -7595,12 +7597,12 @@ SK_InstallWindowHook (HWND hWnd)
   if (game_window.hWnd != 0 && IsWindow (game_window.hWnd))
   {
     game_window.parent =
-      GetAncestor (hWnd, GA_PARENT);
+      SK_CoreWindow_GetAncestor (hWnd, GA_PARENT);
   }
 
 
   if (config.system.log_level > 0)
-    SK_ReleaseAssert (game_window.hWnd == 0 || game_window.hWnd == GetAncestor (hWnd, GA_ROOT));
+    SK_ReleaseAssert (game_window.hWnd == 0 || game_window.hWnd == SK_CoreWindow_GetAncestor (hWnd, GA_ROOT));
 
 
   if (SK_IsAddressExecutable (game_window.WndProc_Original, true))
@@ -7707,7 +7709,7 @@ SK_InstallWindowHook (HWND hWnd)
   game_window.unicode =
     SK_Window_IsUnicode (hWnd) != FALSE;
   game_window.parent  =
-    GetAncestor         (hWnd, GA_PARENT);
+    SK_CoreWindow_GetAncestor (hWnd, GA_PARENT);
 
 
   if (game_window.unicode)
@@ -7979,7 +7981,7 @@ SK_MakeWindowHook (WNDPROC class_proc, WNDPROC wnd_proc, HWND hWnd)
     return;
   }
 
-  hWnd = GetAncestor (hWnd, GA_ROOTOWNER);
+  hWnd = SK_CoreWindow_GetAncestor (hWnd, GA_ROOTOWNER);
 
   wchar_t wszClassName [128] = { };
   wchar_t wszTitle     [128] = { };
