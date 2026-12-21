@@ -630,12 +630,12 @@ SK_Inject_AcquireProcess (void)
 }
 
 bool
-SK_Inject_IsInvadingProcess (DWORD dwThreadId)
+SK_Inject_IsInvadingProcess (DWORD dwProcessId)
 {
   for (const
        volatile LONG& hooked_pid : g_sHookedPIDs)
   {
-    if (ReadAcquire (&hooked_pid) == sk::narrow_cast <LONG> (dwThreadId))
+    if (ReadAcquire (&hooked_pid) == sk::narrow_cast <LONG> (dwProcessId))
       return true;
   }
 
@@ -1668,6 +1668,10 @@ SKX_InstallCBTHook (void)
       SetWindowsHookEx (WH_DEBUG, DebugProc,  hModSelf, 0);
 
     InterlockedExchange (&__SK_HookContextOwner, TRUE);
+
+    // Global hooks are not able to reach UWP games
+    if (SK_GetHostAppUtil ()->isInjectionTool ())
+      SK_Inject_SpawnUWPListener ();
   }
 
   FreeLibrary (hModSelf);
