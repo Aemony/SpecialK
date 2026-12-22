@@ -28,9 +28,12 @@
 #include <SpecialK/stdafx.h>
 #include <SpecialK/plugin/plugin_manager.h>
 
-// FAR's plugin.json, as its releases ship it, and how Special K installs it: in the boot
-//   stage, because FAR sets the game's window up before its swap chain. The signing key
-//   must match the one FAR's releases are signed with.
+// FAR's plugin.json, as its releases ship it, and how Special K installs it when it is
+//   missing: in the background while the game runs, then into the running game (the
+//     game's start-up does not wait for a download). FAR is a boot-stage plug-in, as it
+//       sets the game's window up before its swap chain, so a notification asks for a
+//         restart for that part. The signing key must match the one FAR's releases are
+//           signed with.
 static constexpr const char* far_plugin_json =
   "{\n"
   "  \"name\":        \"FAR\",\n"
@@ -41,11 +44,12 @@ static constexpr const char* far_plugin_json =
   "  \"games\":       [ { \"platform\": \"steam\", \"id\": \"524220\" },\n"
   "                   { \"platform\": \"xbox\",  \"id\": \"39EA002F.NieRAutomataPC\" } ],\n"
   "  \"load_stage\":  \"boot\",\n"
+  "  \"loader_lock_safe\": true,\n"
   "  \"api\":         { \"major\": 1, \"min_minor\": 0 },\n"
   "  \"update\":      { \"manifest\": \"https://github.com/SpecialKO/FAR/releases/latest/download/version.ini\",\n"
   "                   \"signing_key\": \"uz//gMmjC+/Z9TfAS6MtBWuuwGZTYEJUBQZV8cl3TxHefddat430sQsJEw1OWGqgAi5IkKUYLDITTVhriJT8cg==\" },\n"
   "  \"live_reload\": true,\n"
-  "  \"auto_install\": \"boot\"\n"
+  "  \"auto_install\": \"live\"\n"
   "}\n";
 
 void

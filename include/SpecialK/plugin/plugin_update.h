@@ -40,11 +40,19 @@
 #include <string>
 #include <vector>
 
-// Before the plug-ins are found: installs dropped .skplugin files and staged updates
-void SK_PlugInUpdate_BeforeFind   (void);
+// Before the plug-ins are found: installs dropped .skplugin files and staged updates, asking
+//   first where it has to. asks false (while Special K's DLL starts, when no window can show
+//     and no thread can run): only signed updates install, and what would ask or download (a
+//       dropped package or pointer, an unsigned update, a new signing key's notice) is left
+//         for a call that asks; returns whether anything was
+bool SK_PlugInUpdate_BeforeFind   (bool asks = true);
 // After they are found, before any loads: recovery checks and their dialog; may
 //   install fixes (then returns true: find the plug-ins again) or hold plug-ins back
 bool SK_PlugInUpdate_RecoveryCheck (std::vector <SK_ManagedPlugIn>& plugins);
+
+// Whether the recovery check has work (it downloads and waits for a thread), with no
+//   dialog, download or thread: a plug-in to check after a crash or a game update
+bool SK_PlugInUpdate_RecoveryPending (const std::vector <SK_ManagedPlugIn>& plugins);
 
 // Crash marker: set before a plug-in's init, cleared once a frame was drawn with it
 void SK_PlugInUpdate_MarkStarting (const SK_ManagedPlugIn& p);

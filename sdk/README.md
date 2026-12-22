@@ -95,7 +95,9 @@ BOOL SK_PLUGIN_CALL SKPlugIn_ShutdownEx (SK_UnloadReason reason);
 
 `flags` is `SK_PLUGIN_INIT_BOOT` on the first load in the process and
 `SK_PLUGIN_INIT_RELOAD` after a live reload, when boot-only steps (patches made
-before the game started, for example) have already run.
+before the game started, for example) have already run. A boot-stage plug-in
+loaded while Special K's DLL starts also gets `SK_PLUGIN_INIT_LOADER_LOCK`: init
+then must not wait for another thread (see Load stages).
 
 `reason` is `SK_UNLOAD_EXIT` (the game is closing), `SK_UNLOAD_RELOAD` (a newer
 copy is about to load) or `SK_UNLOAD_FAILED` (init returned FALSE or raised an
@@ -243,6 +245,7 @@ Every plug-in folder holds a `plugin.json`. The sample's:
 | `load_stage` | `"boot"`, `"early"` (default) or `"late"`. See below. |
 | `api` | `{ "major": 1, "min_minor": 0 }`: the plug-in API version the plug-in needs. Defaults to Special K's major and minor 0. |
 | `live_reload` | `true` lets Special K swap in a new copy of the DLL while the game runs. Default `false`. |
+| `loader_lock_safe` | `true` says a `boot` plug-in's init waits for no other thread and shows no window, so it can load while Special K's DLL starts. Default `false`: it loads at the boot stage on Special K's init thread instead. See Load stages. |
 | `version` | A version string shown to users. |
 | `build` | An integer, compared with `version.ini`'s builds to find updates. |
 | `update` | `{ "manifest": "<URL of version.ini>", "signing_key": "<base64>" }`. Turns on update checks. See Publishing. |
@@ -272,9 +275,9 @@ with its status, folder kind, version and details, and has the on / off switch.
 
 | Stage | When |
 |---|---|
-| `boot` | During Special K's start-up, before the game creates its window or swap chain. For plug-ins that patch the game's start-up code. The game's D3D11 / DXGI start-up waits for the boot stage, so long work there does not let the game create its swap chain before Special K's DXGI start-up. |
+| `boot` | For plug-ins that patch the game's start-up code. With `"loader_lock_safe": true`, while Special K's DLL starts, before any of the game's code runs. This is under the loader lock, and init gets `SK_PLUGIN_INIT_LOADER_LOCK`: no thread starts until init returns, so init must not wait for one (thread pool work included) or show a window. Do such work inline, on a thread that is not waited for, or in `SK_PLUGIN_CB_FIRST_FRAME`. Without it (or with the game's `[PlugIns] LoadBootAtStartup=false`), on Special K's init thread while the game starts, before Special K's DXGI start-up; the game does not wait for it. Signed updates install before it. What asks first or downloads (a dropped package or pointer file, an unsigned update) can't happen while Special K's DLL starts, so it happens at the game's first frame, before the `late` plug-ins load, once Special K's hooks are in; nothing in the game's start-up waits for it. A `late` plug-in it installs loads then; one of an earlier stage, and an update to one that already runs, load when the game starts again. On a start where Special K checks plug-ins after a crash or a game update, the boot stage runs on Special K's init thread instead, while the game starts; the game does not wait for it, so it can create its device and swap chain before Special K's DXGI start-up. |
 | `early` | With the `When=PlugIn` imports: render and input hooks are in, the first frame has not been drawn. |
-| `late` | At the game's first Present. |
+| `late` | At the game's first Present (after any install questions left from Special K's start-up). |
 
 Each stage also loads anything from earlier stages that has not loaded yet.
 

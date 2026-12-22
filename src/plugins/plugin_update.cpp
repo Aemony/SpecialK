@@ -551,6 +551,23 @@ namespace
     return SK_FormatStringW (L"Game.%08x", crc32c (0, exe.data (), exe.size () * sizeof (wchar_t)));
   }
 
+  // What the recovery check looks at: the plug-in's last start in this game drew no
+  //   frame (its crash marker is still set), or the game executable changed since
+  bool recovery_flagged ( const state_s& st, const std::wstring& game, const std::wstring& fingerprint,
+                          bool* crashed = nullptr )
+  {
+    wchar_t last [256] = { };
+    GetPrivateProfileStringW (game.c_str (), L"Fingerprint", L"", last, 256, st.games_ini ().c_str ());
+
+    const bool crash =
+      GetPrivateProfileIntW (game.c_str (), L"Starting", 0, st.games_ini ().c_str ()) != 0;
+
+    if (crashed != nullptr)
+       *crashed = crash;
+
+    return crash || (last [0] != L'\0' && fingerprint != last);
+  }
+
   int installed_build (const SK_ManagedPlugIn& p, const state_s& st)
   {
     const std::wstring build = st.get (L"Version.Local", L"InstalledBuild");
@@ -906,6 +923,20 @@ namespace
     cfg.pButtons           = btns.data ();
     cfg.nDefaultButton     = btns.empty () ? 0 : btns.front ().nButtonID;
 
+    // Over the game's window: install questions come at its first frame. Not owned by it,
+    //   as disabling the game's window could wait for a thread that waits for this frame
+    cfg.pfCallback =
+      [](HWND hWnd, UINT uNotification, WPARAM, LPARAM, LONG_PTR) -> HRESULT
+      {
+        if (uNotification == TDN_CREATED)
+        {
+          SetWindowPos        (hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+          SetForegroundWindow (hWnd);
+        }
+
+        return S_OK;
+      };
+
     int button = 0;
 
     if (FAILED (SK_TaskDialogIndirect (&cfg, &button, nullptr, nullptr)))
@@ -1037,9 +1068,29 @@ namespace
   // Staged updates: install before the plug-in loads
   ///////////////////////////////////////////////////////////////////////////
 
-  void apply_staged (const fs::path& dir)
+  // asks: false while Special K's DLL starts, when no window can show (a task dialog
+  //   returns at once, as if declined): an update that would ask is then left (left = true),
+  //     and a signing key's notice waits for the next call that asks
+  void apply_staged (const fs::path& dir, bool asks, bool& left)
   {
     const state_s st { dir };
+
+    const std::wstring new_key = st.get (L"Notice", L"NewSigningKey");
+
+    if (! new_key.empty ())
+    {
+      if (! asks)
+        left = true;
+
+      else
+      {
+        task_dialog ( L"Special K Plug-In Update", st.get (L"Notice", L"Title") + L" changed its signing key",
+                      L"The update installed, but later updates are only trusted if they are signed with the new key:\n\n" + new_key,
+                      { { IDOK, L"OK" } }, TD_WARNING_ICON );
+
+        WritePrivateProfileStringW (L"Notice", nullptr, nullptr, st.ini ().c_str ());
+      }
+    }
 
     const std::wstring archive = st.get (L"Staged", L"Archive");
     const std::wstring folder  = st.get (L"Staged", L"Folder");
@@ -1064,6 +1115,12 @@ namespace
 
     if (st.get (L"Staged", L"Signed") != L"1")
     {
+      if (! asks)
+      {
+        left = true;
+        return;
+      }
+
       const int choice =
         task_dialog ( L"Special K Plug-In Update", L"Install an unsigned update?",
                       title + L" is ready to install into\n" + folder + L"\n\n"
@@ -1087,9 +1144,19 @@ namespace
       {
         if (! old_key.empty ())
         {
-          task_dialog ( L"Special K Plug-In Update", m.title + L" changed its signing key",
-                        L"The update installed, but later updates are only trusted if they are signed with the new key:\n\n" + m.signing_key,
-                        { { IDOK, L"OK" } }, TD_WARNING_ICON );
+          if (asks)
+          {
+            task_dialog ( L"Special K Plug-In Update", m.title + L" changed its signing key",
+                          L"The update installed, but later updates are only trusted if they are signed with the new key:\n\n" + m.signing_key,
+                          { { IDOK, L"OK" } }, TD_WARNING_ICON );
+          }
+
+          else
+          {
+            st.set (L"Notice", L"Title",         m.title);
+            st.set (L"Notice", L"NewSigningKey", m.signing_key);
+            left = true;
+          }
         }
 
         st.set (L"Trust", L"SigningKey", m.signing_key);
@@ -1151,7 +1218,10 @@ namespace
   // inbox: <Special K>\PlugIns\Inbox, where SKIF puts a package that was opened from
   //   Explorer. A plug-in for every game installs from there into PlugIns\ThirdParty;
   //   one for a game waits there for that game. The file goes once handled.
-  void install_drop (const fs::path& file, bool inbox, const fs::path& processed_ini)
+  // asks: false while Special K's DLL starts, when no window can show and no thread can
+  //   run: a package (it asks first) or a pointer (it asks, then downloads) is then left
+  //     (left = true)
+  void install_drop (const fs::path& file, bool inbox, const fs::path& processed_ini, bool asks, bool& left)
   {
     std::string data;
 
@@ -1194,6 +1264,12 @@ namespace
     {
       SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is neither a plug-in package nor a pointer", file.filename ().c_str ());
       mark_done ();
+      return;
+    }
+
+    if (! asks)
+    {
+      left = true;
       return;
     }
 
@@ -1386,50 +1462,92 @@ SK_PlugInUpdate_GameFingerprint (void)
   return fp;
 }
 
-void
-SK_PlugInUpdate_BeforeFind (void)
+namespace
 {
-  // Staged updates
-  std::error_code ec;
-
-  const fs::path root = fs::path (sk_root ()) / LR"(Version\PlugIns)";
-
-  for (const auto& entry : fs::directory_iterator (root, ec))
+  fs::path staged_root (void)
   {
-    if (entry.is_directory (ec))
-      apply_staged (entry.path ());
+    return fs::path (sk_root ()) / LR"(Version\PlugIns)";
   }
 
   // Dropped .skplugin files: the game's folder and config folder install for this
   //   game (and are remembered by hash in the game's profile); the inbox, where SKIF
-  //   puts a package opened from Explorer, per the plug-in's scope
-  const fs::path processed = fs::path (SK_GetConfigPath ()) / L"skplugin.ini";
-
-  const std::pair <fs::path, bool> places [] = {
-    { fs::path (SK_GetHostPath   ()),                 false },
-    { fs::path (SK_GetConfigPath ()),                 false },
-    { fs::path (sk_root ()) / LR"(PlugIns\Inbox)",    true  }
-  };
-
-  std::vector <fs::path> seen;
-
-  for (const auto& [folder, inbox] : places)
+  //   puts a package opened from Explorer, per the plug-in's scope. Each file once,
+  //   with whether it came from the inbox
+  std::vector <std::pair <fs::path, bool>> dropped_files (void)
   {
-    for (const auto& entry : fs::directory_iterator (folder, ec))
+    std::error_code ec;
+
+    const std::pair <fs::path, bool> places [] = {
+      { fs::path (SK_GetHostPath   ()),                 false },
+      { fs::path (SK_GetConfigPath ()),                 false },
+      { fs::path (sk_root ()) / LR"(PlugIns\Inbox)",    true  }
+    };
+
+    std::vector <std::pair <fs::path, bool>> files;
+
+    for (const auto& [folder, inbox] : places)
     {
-      if (! entry.is_regular_file (ec) || _wcsicmp (entry.path ().extension ().c_str (), L".skplugin") != 0)
-        continue;
+      for (const auto& entry : fs::directory_iterator (folder, ec))
+      {
+        if (! entry.is_regular_file (ec) || _wcsicmp (entry.path ().extension ().c_str (), L".skplugin") != 0)
+          continue;
 
-      const fs::path file = fs::weakly_canonical (entry.path (), ec);
+        const fs::path file = fs::weakly_canonical (entry.path (), ec);
 
-      if (std::find (seen.begin (), seen.end (), file) != seen.end ())
-        continue;
+        if (std::find_if (files.begin (), files.end (), [&] (const auto& f) { return f.first == file; }) != files.end ())
+          continue;
 
-      seen.push_back (file);
-
-      install_drop (file, inbox, processed);
+        files.emplace_back (file, inbox);
+      }
     }
+
+    return files;
   }
+
+  fs::path processed_ini (void)
+  {
+    return fs::path (SK_GetConfigPath ()) / L"skplugin.ini";
+  }
+}
+
+bool
+SK_PlugInUpdate_BeforeFind (bool asks)
+{
+  // Staged updates: downloaded already, unpacked and copied here
+  std::error_code ec;
+
+  bool left = false;
+
+  for (const auto& entry : fs::directory_iterator (staged_root (), ec))
+  {
+    if (entry.is_directory (ec))
+      apply_staged (entry.path (), asks, left);
+  }
+
+  const fs::path processed = processed_ini ();
+
+  for (const auto& [file, inbox] : dropped_files ())
+    install_drop (file, inbox, processed, asks, left);
+
+  return left;
+}
+
+bool
+SK_PlugInUpdate_RecoveryPending (const std::vector <SK_ManagedPlugIn>& plugins)
+{
+  const std::wstring fingerprint = SK_PlugInUpdate_GameFingerprint ();
+  const std::wstring game        = game_key ();
+
+  for (const auto& p : plugins)
+  {
+    if (p.status != SK_PlugInStatus::NotLoaded || p.kind == SK_PlugInFolder::Development)
+      continue;
+
+    if (recovery_flagged (state_for (p), game, fingerprint))
+      return true;
+  }
+
+  return false;
 }
 
 bool
@@ -1470,17 +1588,10 @@ SK_PlugInUpdate_RecoveryCheck (std::vector <SK_ManagedPlugIn>& plugins)
     if (p.status != SK_PlugInStatus::NotLoaded || p.kind == SK_PlugInFolder::Development)
       continue;
 
-    const state_s      st   = state_for (p);
-    const std::wstring last = [&] {
-      wchar_t buf [256] = { };
-      GetPrivateProfileStringW (game.c_str (), L"Fingerprint", L"", buf, 256, st.games_ini ().c_str ());
-      return std::wstring (buf);
-    } ();
+    const state_s st      = state_for (p);
+    bool          crashed = false;
 
-    const bool crashed =
-      GetPrivateProfileIntW (game.c_str (), L"Starting", 0, st.games_ini ().c_str ()) != 0;
-
-    if (crashed || (! last.empty () && last != fingerprint))
+    if (recovery_flagged (st, game, fingerprint, &crashed))
     {
       auto f     = std::make_shared <flagged_s> ();
       f->p       = &p;
@@ -1794,7 +1905,9 @@ SK_PlugInUpdate_ApplyStagedNow (const SK_ManagedPlugIn& p)
   const int          before = installed_build (p, st);
   const std::wstring title  = st.get (L"Staged", L"Title");
 
-  apply_staged (st.dir);
+  bool left = false;
+
+  apply_staged (st.dir, true, left);
 
   const bool installed = installed_build (p, st) != before;
 

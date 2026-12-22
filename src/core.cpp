@@ -634,7 +634,8 @@ extern void BasicInit (void);
              init_fn ();
 
 #ifdef _WIN64
-  // Plug-ins Special K offers for this game (its catalog), listed before the plug-ins are found
+  // Plug-ins Special K offers for this game (its catalog). The plug-ins were found as Special
+  //   K's DLL started: the boot stage checks the catalog against them
   if (SK_GetCurrentGameID () == SK_GAME_ID::NieRAutomata)
   {
     extern void SK_NieRAutomata_InitPlugin (void);
@@ -642,7 +643,9 @@ extern void BasicInit (void);
   }
 #endif
 
-  // Plug-ins (plugin.json) that patch start-up code
+  // Plug-ins (plugin.json) that patch start-up code: loaded by SK_StartupCore (installs that
+  //   ask or download wait for the game's first frame), unless a plug-in was checked after a
+  //   crash or a game update, which this stage does
   SK_PlugInManager_LoadStage (SK_PlugInStage::Boot);
 
   // Legacy plugin init for plugins that do not register a callback fn
@@ -2351,6 +2354,11 @@ SK_StartupCore (const wchar_t* backend, void* callback)
 
 #ifndef _THREADED_BASIC_INIT
     BasicInit ();
+
+    // Plug-ins (plugin.json) of the boot stage, with the config loaded and Special K's
+    //   own hooks in, before the game's code runs; SK_InitCore's boot stage finishes
+    if (! SK_IsRunDLLInvocation () && SK_GetCurrentGameID () != SK_GAME_ID::Launcher)
+      SK_PlugInManager_LoadBootAtStartup ();
 
     if ((! config.compatibility.init_on_separate_thread) ||
            config.compatibility.init_sync_for_streamline)// ||
