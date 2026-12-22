@@ -1711,6 +1711,11 @@ SK_Attach (DLL_ROLE role)
 
       _time64 (&__SK_DLL_AttachTime);
 
+      // Before start (): SK_StartupCore loads the boot stage's plug-ins, and their
+      //   copies and crash markers are named by crc32c (...), which returns its seed
+      //     (0) until this has run. Only this thread gets here, so it waits for none
+      __crc32_init ();
+
       InterlockedCompareExchangeAcquire (
         &__SK_DLL_Attached,
           pBootStrapper != nullptr ?
@@ -1719,8 +1724,6 @@ SK_Attach (DLL_ROLE role)
 
       if (SK_DLL_IsAttached ())
       {
-        __crc32_init ();
-
         SK_MinHook_Init ();
 
         return TRUE;
