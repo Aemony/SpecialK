@@ -11,5 +11,4 @@ dev
 diag*
 release*
 pre-release*
-fix/dxgi-late-bootstrap
 fix/dxgi-bootstrap-race  # PR #460: its start-up waits stay out of Frosted K
