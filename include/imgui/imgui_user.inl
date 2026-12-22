@@ -13,6 +13,7 @@ volatile LONG
   __SK_KeyMessageCount = 0;
 
 #include <SpecialK/utility.h>
+#include <SpecialK/input/core_window.h>
 #include <SpecialK/config.h>
 #include <SpecialK/thread.h>
 #include <SpecialK/tls.h>
@@ -4075,6 +4076,8 @@ SK_ImGui_User_NewFrame (void)
     SK_Thread_CreateEx (SK_ImGui_BackupInputThread,
                           L"[SK] Backup Input Thread", nullptr);
   );
+
+  SK_CoreWindow_Update ();
 
   static bool managed_once = false;
 
