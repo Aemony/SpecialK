@@ -56,6 +56,7 @@ namespace
 
     // Special K's catalog for this game, and catalog installs under way or done (by name)
     std::vector <SK_ManagedPlugIn>  catalog;
+    bool                            catalog_checked = false; // against the plug-ins found, once
     std::map <std::wstring, std::wstring>
                                     catalog_status;
 
@@ -704,7 +705,8 @@ namespace
         SK_PlugInUpdate_InstallInto (c, c.folder, status);
 
       const bool live =
-        ok && automatic && c.auto_install == SK_PlugInAutoInstall::Live && c.live_reload;
+        ok && automatic && c.live_reload && ( c.auto_install == SK_PlugInAutoInstall::Live ||
+                                              c.auto_install == SK_PlugInAutoInstall::Boot );
 
       if (ok)
         status += live ? L"; loading it" : L"; it loads the next time the game starts";
@@ -734,12 +736,10 @@ namespace
     } ).detach ();
   }
 
-  // When the plug-ins are first found: catalog plug-ins with "auto_install" that are
-  //   missing. True when one installed in this thread (it is then found again).
-  bool auto_install (manager_s& m)
+  // Once the plug-ins were found: catalog plug-ins with "auto_install" that are missing
+  //   install in the background (the game's start-up does not wait for a download)
+  void auto_install (manager_s& m)
   {
-    bool installed_now = false;
-
     for (const auto& c : m.catalog)
     {
       if (installed (m, c.name) || c.auto_install == SK_PlugInAutoInstall::None)
@@ -751,30 +751,12 @@ namespace
         continue;
       }
 
-      if (c.auto_install == SK_PlugInAutoInstall::Boot)
-      {
-        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed; installing it before the game starts...", c.name.c_str ());
+      SK_LOGs0 ( __SK_SUBSYSTEM__, L"%ws is not installed; installing it in the background (%ws)",
+                   c.name.c_str (), c.auto_install != SK_PlugInAutoInstall::NextStart && c.live_reload ? L"loads when done"
+                                                                                                      : L"loads at the next start" );
 
-        std::wstring status;
-
-        const bool ok =
-          SK_PlugInUpdate_InstallInto (c, c.folder, status);
-
-        m.catalog_status [c.name] = status;
-        installed_now            |= ok;
-      }
-
-      else
-      {
-        SK_LOGs0 ( __SK_SUBSYSTEM__, L"%ws is not installed; installing it in the background (%ws)",
-                     c.name.c_str (), c.auto_install == SK_PlugInAutoInstall::Live ? L"loads when done"
-                                                                                   : L"loads at the next start" );
-
-        install_in_background (m, c, true);
-      }
+      install_in_background (m, c, true);
     }
-
-    return installed_now;
   }
 
   // At the end of a frame, with the manager's lock held: "auto_install": "live" plug-ins
@@ -813,7 +795,27 @@ namespace
 
       // Its first frame has passed
       if (p.status == SK_PlugInStatus::Loaded)
+      {
         SK_PlugInUpdate_MarkWorking (p);
+
+        // It would load before the first frame on any other start: what it changes as the
+        //   game starts comes with the next one
+        if (p.stage < SK_PlugInStage::Late)
+        {
+          SK_LOGs0 ( __SK_SUBSYSTEM__, L"%ws loaded into the running game; what it changes as "
+                                       L"the game starts comes with the next start", p.name.c_str () );
+
+          SK_ImGui_CreateNotification (
+            "PlugIn.Install", SK_ImGui_Toast::Info,
+              SK_FormatString ("%ws was installed and is running. Restart the game for all of "
+                               "it: some of what it changes only takes effect as the game starts.",
+                                 p.title.c_str ()).c_str (),
+                "Special K Plug-In Installed",
+                  20000, SK_ImGui_Toast::UseDuration |
+                         SK_ImGui_Toast::ShowCaption |
+                         SK_ImGui_Toast::ShowTitle );
+        }
+      }
     }
   }
 
@@ -1305,18 +1307,6 @@ SK_PlugInManager_LoadStage (SK_PlugInStage stage)
 
     find_plugins (m);
 
-    for (const auto& c : m.catalog)
-    {
-      if (! installed (m, c.name) && c.auto_install == SK_PlugInAutoInstall::None)
-        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed; the control panel offers it", c.name.c_str ());
-    }
-
-    if (auto_install (m))
-    {
-      m.plugins.clear ();
-      find_plugins (m);
-    }
-
     // A plug-in flagged after a game patch or a crash: maybe updated (then found
     //   again), maybe held back for this session
     if (SK_PlugInUpdate_RecoveryCheck (m.plugins))
@@ -1344,6 +1334,19 @@ SK_PlugInManager_LoadStage (SK_PlugInStage stage)
         }
       }
     }
+  }
+
+  // Special K's catalog for this game, listed on its init thread before the boot stage:
+  //   the plug-ins were found already, as Special K's DLL started or just above
+  if (! m.catalog.empty () && ! std::exchange (m.catalog_checked, true))
+  {
+    for (const auto& c : m.catalog)
+    {
+      if (! installed (m, c.name) && c.auto_install == SK_PlugInAutoInstall::None)
+        SK_LOGs0 (__SK_SUBSYSTEM__, L"%ws is not installed; the control panel offers it", c.name.c_str ());
+    }
+
+    auto_install (m);
   }
 
   std::vector <SK_ManagedPlugIn> next_start;

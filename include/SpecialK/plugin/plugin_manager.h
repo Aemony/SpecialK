@@ -68,8 +68,8 @@ enum class SK_PlugInStatus {
 // A catalog plug-in's "auto_install": installed without asking when it is missing
 enum class SK_PlugInAutoInstall {
   None,      // offered in the control panel only
-  Boot,      // "boot": downloaded in the boot stage, before the game's swap chain; the
-             //   game's start-up waits for it
+  Boot,      // "boot": as "live". The game's start-up does not wait for a download (Special
+             //   K never holds it), so nothing can install before the game's swap chain
   Live,      // "live": downloaded in the background and loaded into the running game
              //   (SK_PLUGIN_INIT_LATE) when it allows live reload, else at the next start
   NextStart  // "next_start": downloaded in the background, loads at the next start
