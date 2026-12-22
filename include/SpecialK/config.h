@@ -1778,7 +1778,7 @@ enum class SK_GAME_ID
   GodEater3,                    // ge3.exe
   WatchDogs,                    // watch_dogs.exe
   WatchDogs2,                   // WatchDogs2.exe
-  NieRAutomata,                 // NieRAutomata.exe
+  NieRAutomata,                 // NieRAutomata.exe, NieRAutomataCompat.exe
   Warframe_x64,                 // Warframe.x64.exe
   LEGOCityUndercover,           // LEGOLCUR_DX11.exe
   Sacred,                       // sacred.exe
