@@ -633,6 +633,16 @@ extern void BasicInit (void);
   for (auto& init_fn : plugin_mgr->init_fns)
              init_fn ();
 
+#ifdef _WIN64
+  // Plug-ins Special K offers for this game (its catalog). The plug-ins were found as Special
+  //   K's DLL started: the boot stage checks the catalog against them
+  if (SK_GetCurrentGameID () == SK_GAME_ID::NieRAutomata)
+  {
+    extern void SK_NieRAutomata_InitPlugin (void);
+                SK_NieRAutomata_InitPlugin ();
+  }
+#endif
+
   // Plug-ins (plugin.json) that patch start-up code: loaded by SK_StartupCore (installs that
   //   ask or download wait for the game's first frame), unless a plug-in was checked after a
   //   crash or a game update, which this stage does
@@ -642,14 +652,6 @@ extern void BasicInit (void);
   switch (SK_GetCurrentGameID ())
   {
 #ifdef _WIN64
-    case SK_GAME_ID::NieRAutomata:
-    {
-      // The external FAR plug-in replaces the built-in one
-      extern bool SK_Import_HasPlugIn (const wchar_t* wszFileName);
-      if (! SK_Import_HasPlugIn (L"FAR64.dll") && ! SK_PlugInManager_HasDLL (L"FAR64.dll"))
-        SK_FAR_InitPlugin ();
-    } break;
-
     case SK_GAME_ID::BlueReflection:
       SK_IT_InitPlugin ();
       break;
