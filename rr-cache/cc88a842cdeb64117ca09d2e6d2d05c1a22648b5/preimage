@@ -1,0 +1,672 @@
+/**
+ * This file is part of Special K.
+ *
+ * Special K is free software : you can redistribute it
+ * and/or modify it under the terms of the GNU General Public License
+ * as published by The Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Special K is distributed in the hope that it will be useful,
+ *
+ * But WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Special K.
+ *
+ *   If not, see <http://www.gnu.org/licenses/>.
+ *
+**/
+
+//
+// NieR:Automata: FAR (Fix Automata Rendering) is a separate plug-in, FAR64.dll
+//   (https://github.com/SpecialKO/FAR). Special K offers it in the control panel and
+//     keeps it up to date; the game's start-up defaults are in config.cpp.
+//
+
+#include <SpecialK/stdafx.h>
+<<<<<<<
+
+
+#include <SpecialK/plugin/plugin_mgr.h>
+#include <SpecialK/plugin/nier.h>
+#include <SpecialK/render/dxgi/dxgi_hdr.h>
+#include <SpecialK/render/d3d11/d3d11_core.h>
+
+
+
+#define FAR_VERSION_NUM L"0.10.3"
+#define FAR_VERSION_STR L"FAR v " FAR_VERSION_NUM
+
+// Block until update finishes, otherwise the update dialog
+//   will be dismissed as the game crashes when it tries to
+//     draw the first frame.
+volatile LONG   __FAR_init        = FALSE;
+         float  __FAR_MINIMUM_EXT = 0.0F;
+         bool   __FAR_Freelook    = false;
+         bool   __FAR_FastLoads   = false;
+
+extern float __target_fps;
+
+#define WORKING_FPS_UNCAP
+#define WORKING_CAMERA_CONTROLS
+#define WORKING_GAMESTATES
+#define WORKING_FPS_SLEEP_FIX
+
+
+#define mbegin(addr, len)   \
+  VirtualProtect (          \
+    addr,                   \
+    len,                    \
+    PAGE_EXECUTE_READWRITE, \
+    &old_protect_mask       \
+);
+
+#define mend(addr, len)  \
+  VirtualProtect (       \
+    addr,                \
+    len,                 \
+    old_protect_mask,    \
+    &old_protect_mask    \
+);
+
+struct far_game_state_s
+{
+  uintptr_t
+         uiBaseAddr   = 0x0;
+
+  DWORD* pMenu        = nullptr;
+  DWORD* pLoading     = nullptr;
+  DWORD* pLoading2    = nullptr;
+  DWORD* pHacking     = nullptr;
+  DWORD* pShortcuts   = nullptr;
+
+  float* pHUDOpacity  = nullptr;
+
+  int    present_rate = 1;     // VSYNC
+  bool   fast_loading = false; // Limiter's suspended to make loads faster
+  bool   capped       = true;  // Actual state of limiter
+  bool   enforce_cap  = true;  // User's current preference
+  bool   patchable    = false; // True only if the memory addresses can be validated
+  bool   bSteam       = false;
+  bool   bSteam2021   = false;
+
+  bool isInMenu   (void) { return ( pMenu      != nullptr && (*pMenu      & 0x1) != 0 ); }
+  bool isLoading  (void) { return ( pLoading   != nullptr && (*pLoading   & 0x1) != 0 ); }
+  bool isHacking  (void) { if   (! isSteam2021 ())
+                           return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 );
+                           return ( pHacking   != nullptr && (*pHacking   & 0x2) != 0 );
+    }
+  bool isShorting (void) { return ( pShortcuts != nullptr && (*pShortcuts & 0x1) != 0 ); }
+
+  bool needFPSCap (void) {
+    if (! patchable)
+      return true;
+
+    if (enforce_cap)
+      return true;
+
+    __try {
+      if (__FAR_FastLoads && isLoading ())
+      {
+        return false;
+      }
+
+      if (isSteam2021 ())
+      {
+        DWORD* pCursorVisible =
+          (DWORD *)(uiBaseAddr + 0x0F82E38);
+
+        void **ppHacking =
+          (void **)(uiBaseAddr + 0x0176D480);
+
+        pHacking =
+          (DWORD *)*ppHacking + 0x4B;
+
+        __try
+        {
+          if (*pCursorVisible || isHacking ())
+            return true;
+        }
+
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+      }
+
+      return
+        ( isInMenu () || isShorting () );
+    }
+
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      patchable = false;
+
+      return true;
+    }
+  }
+
+  void capFPS   (void);
+  void uncapFPS (void);
+
+  void initForSteam (void)
+  {
+    bSteam          = true;
+    bSteam2021      = false;
+    __FAR_FastLoads = false;
+
+    // Game state addresses courtesy of Francesco149
+    pMenu        = reinterpret_cast <DWORD *> (0x14190D494); //0x1418F39C4;
+    pLoading     = reinterpret_cast <DWORD *> (0x14198F0A0); //0x141975520;
+    pHacking     = reinterpret_cast <DWORD *> (0x1410FA090); //0x1410E0AB4;
+    pShortcuts   = reinterpret_cast <DWORD *> (0x141415AC4); //0x1413FC35C;
+
+    pHUDOpacity  = reinterpret_cast <float *> (0x1419861BC); //0x14196C63C;
+  }
+
+  void initForMicrosoft (void)
+  {
+    bSteam          = false;
+    bSteam2021      = false;
+    __FAR_FastLoads = true;
+
+    uiBaseAddr =
+      reinterpret_cast <uintptr_t> (
+        SK_Debug_GetImageBaseAddr ()
+      );
+
+    pMenu      = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A46C);
+    pLoading   = reinterpret_cast <DWORD *> (uiBaseAddr + 0x146AEC0);
+
+    pHacking   = nullptr;
+    pShortcuts = nullptr;
+  //pHacking   = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A46C /* WRONG */);
+  //pShortcuts = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A408);
+  }
+
+  void initForSteam2021 (void);
+
+  bool isSteam     (void) const { return bSteam;     }
+  bool isSteam2021 (void) const { return bSteam2021; }
+  bool isMicrosoft (void) const { return
+   ! ( isSteam     ()
+    || isSteam2021 () );
+  }
+
+  struct {
+    struct {
+      uint8_t spinlock_bytes [2] = { 0x0, 0x0                     };
+      uint8_t sleep_bytes    [6] = { 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 };
+    } enable, disable;
+  } fps_limit;
+} static game_state;
+
+struct far_lod_patch_s {
+  typedef void*    (* sub_84CD60_Fn) (void* a1, void* a2, void* a3, void* a4,
+                                      void* a5, void* a6, void* a7, void* a8);
+  typedef uint32_t (* IsAOAllowed_Fn)(void* a1);
+
+  static constexpr uintptr_t HookAddr              = 0x084CD60;
+  static constexpr uintptr_t Hook2Addr             = 0x084D070;
+  static constexpr uintptr_t SettingAddr_AOEnabled = 0x1421F58;
+  static constexpr uintptr_t IsAOAllowedAddr       = 0x078BC20;
+
+  static sub_84CD60_Fn  sub_84CD60_Orig;
+  static sub_84CD60_Fn  sub_84D070_Orig;
+  static IsAOAllowed_Fn IsAOAllowed_Orig;
+
+#pragma pack(push, 1)
+  struct NA_Mesh
+  {
+    /* 0x000 */ uint8_t  Unk000 [0x390];
+    /* 0x390 */ void*    ShadowArray;             // some kind of array/vector related with shadows, "ShadowCast" flag affects something in the entries
+    /* 0x398 */ uint8_t  Unk398 [0x058];
+    /* 0x3F0 */ float*   DistRates;               // pointer to "DistRate0"-"DistRate3"
+    /* 0x3F8 */ uint32_t NumDistRates;
+    /* 0x3FC */ float    Unk3FC;
+    /* 0x400 */ uint32_t Unk400;                  // "UseLostLOD", gets set if using dist rates?
+    /* 0x404 */ uint32_t Unk404;                  // if set, Unk3FC = 0.05 ?
+    /* 0x408 */ uint8_t  Unk408 [0x118];
+    /* 0x520 */ uint32_t Unk520;                  // "UseCullAABB" sets/removes 0x10 flag
+    /* 0x524 */ float    Unk524;
+    /* 0x528 */ uint8_t  Unk528 [0x048];
+    /* 0x570 */ uint32_t Unk570;                  // "CamAlpha" sets to 1 or 0
+    /* 0x574 */ float    Unk574;
+    /* 0x578 */ float    Unk578;                  // "CamAlpha"
+    /* 0x57C */ float    Unk57C;
+    /* 0x580 */ uint32_t Unk580;
+    /* 0x584 */ uint32_t AmbientOcclusionAllowed; // "AO_OFF" sets to 0
+    /* 0x588 */ uint32_t Unk588;
+    /* 0x58C */ uint32_t Unk58C;
+    /* 0x590 */ uint8_t  Unk590 [0x058];
+    /* 0x5E8 */ float    BloomStrength;           // always 0 or 1 ?
+
+    void DisableLODs (void)
+    {
+      // Set all DistRates to 0
+      if (DistRates != nullptr)
+      {
+        DistRates [0] = 0.0f;
+        DistRates [1] = 0.0f;
+        DistRates [2] = 0.0f;
+        DistRates [3] = 0.0f;
+      }
+
+      // Set number of DistRates to 1 (0 causes weird issues)
+      NumDistRates = 1;
+
+      // Disable UseLostLOD
+      Unk400 = 0;
+      Unk404 = 0;
+
+      // Remove UseCullAABB flag
+      Unk520 &= 0xFFFFFFEF;
+    }
+  };
+  static_assert(sizeof(NA_Mesh) == 0x5EC); // not proper size lol
+#pragma pack(pop)
+
+  static volatile bool _ApplyPatch;
+
+  static void*
+  sub_84CD60 (NA_Mesh* a1, BYTE* a2, void* a3, void* a4,
+                 void* a5, void* a6, void* a7, void* a8)
+  {
+    // In case something in orig function depends on LOD details, disable first
+    if (_ApplyPatch) a1->DisableLODs ();
+
+    auto ret =
+      sub_84CD60_Orig (a1, a2, a3, a4, a5, a6, a7, a8);
+
+    // Make sure LOD data is disabled
+    if (_ApplyPatch) a1->DisableLODs ();
+
+    return ret;
+  }
+
+  static void*
+  sub_84D070 (NA_Mesh* a1, BYTE* a2, void* a3, void* a4,
+                 void* a5, void* a6, void* a7, void* a8)
+  {
+    // In case something in orig function depends on LOD details, disable first
+    if (_ApplyPatch) a1->DisableLODs ();
+
+    auto ret =
+      sub_84D070_Orig (a1, a2, a3, a4, a5, a6, a7, a8);
+
+    // Make sure LOD data is disabled
+    if (_ApplyPatch) a1->DisableLODs ();
+
+    return ret;
+  }
+
+  static uint32_t
+  IsAOAllowed (void* a1)
+  {
+    if (! IsAOAllowed_Orig (a1))
+      return 0;
+
+    else if (! _ApplyPatch)
+      return 1;
+
+    auto result =
+      *(uint32_t *)(game_state.uiBaseAddr + SettingAddr_AOEnabled) != 0;
+
+    return result;
+  }
+
+  static bool init (void)
+  {
+    if (! game_state.isSteam2021 ())
+      return false;
+
+    void *pHookTarget        = (void *)(game_state.uiBaseAddr +        HookAddr);
+    void *pHook2Target       = (void *)(game_state.uiBaseAddr +       Hook2Addr);
+    void *pIsAOAllowedTarget = (void *)(game_state.uiBaseAddr + IsAOAllowedAddr);
+
+    MH_STATUS status =
+      SK_CreateFuncHook  (                       L"sub_84CD60",
+                                                  pHookTarget,
+                                  far_lod_patch_s::sub_84CD60,
+         static_cast_p2p <void> (&far_lod_patch_s::sub_84CD60_Orig) );
+
+    if (status != MH_OK)
+      return false;
+
+    status =
+      SK_CreateFuncHook  (                       L"sub_84D070",
+                                                  pHook2Target,
+                                  far_lod_patch_s::sub_84D070,
+         static_cast_p2p <void> (&far_lod_patch_s::sub_84D070_Orig) );
+
+    if (status != MH_OK)
+      return false;
+
+    status =
+      SK_CreateFuncHook  (                       L"IsAOAllowed",
+                                                  pIsAOAllowedTarget,
+                                  far_lod_patch_s::IsAOAllowed,
+         static_cast_p2p <void> (&far_lod_patch_s::IsAOAllowed_Orig) );
+
+    if (status != MH_OK)
+      return false;
+
+    MH_QueueEnableHook (       pHookTarget);
+    MH_QueueEnableHook (      pHook2Target);
+    MH_QueueEnableHook (pIsAOAllowedTarget);
+
+    return true;
+  }
+};
+
+far_lod_patch_s::sub_84CD60_Fn  far_lod_patch_s::sub_84CD60_Orig  = nullptr;
+far_lod_patch_s::sub_84CD60_Fn  far_lod_patch_s::sub_84D070_Orig  = nullptr;
+far_lod_patch_s::IsAOAllowed_Fn far_lod_patch_s::IsAOAllowed_Orig = nullptr;
+volatile bool                   far_lod_patch_s::_ApplyPatch      = false;
+
+
+SK_LazyGlobal <sk::ParameterFactory>
+                      far_factory;
+iSK_INI*              far_prefs                     = nullptr;
+wchar_t               far_prefs_file [MAX_PATH + 2] = {     };
+sk::ParameterInt*     far_gi_workgroups             = nullptr;
+sk::ParameterFloat*   far_gi_min_light_extent       = nullptr;
+sk::ParameterInt*     far_bloom_width               = nullptr;
+sk::ParameterBool*    far_bloom_disable             = nullptr;
+sk::ParameterBool*    far_fix_motion_blur           = nullptr;
+sk::ParameterInt*     far_bloom_skip                = nullptr;
+sk::ParameterInt*     far_ao_width                  = nullptr;
+sk::ParameterInt*     far_ao_height                 = nullptr;
+sk::ParameterBool*    far_ao_disable                = nullptr;
+//sk::ParameterBool*    far_limiter_busy              = nullptr;
+sk::ParameterBool*    far_uncap_fps                 = nullptr;
+sk::ParameterBool*    far_fastload                  = nullptr;
+sk::ParameterBool*    far_rtss_warned               = nullptr;
+sk::ParameterBool*    far_osd_disclaimer            = nullptr;
+sk::ParameterBool*    far_accepted_license          = nullptr;
+sk::ParameterStringW* far_hudless_binding           = nullptr;
+sk::ParameterStringW* far_center_lock               = nullptr;
+sk::ParameterStringW* far_focus_lock                = nullptr;
+sk::ParameterStringW* far_free_look                 = nullptr;
+sk::ParameterBool*    far_lod_fix                   = nullptr;
+
+
+static D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
+static D3D11Dev_CreateShaderResourceView_pfn _D3D11Dev_CreateShaderResourceView_Original  = nullptr;
+static D3D11Dev_CreateTexture2D_pfn          _D3D11Dev_CreateTexture2D_Original           = nullptr;
+static D3D11_DrawIndexed_pfn                 _D3D11_DrawIndexed_Original                  = nullptr;
+static D3D11_Draw_pfn                        _D3D11_Draw_Original                         = nullptr;
+
+
+struct
+{
+  bool        enqueue = false; // Trigger a Steam screenshot
+  int         clear   = 4;     // Reset enqueue after 3 frames
+  float       opacity = 1.0F;  // Original HUD opacity
+
+  SK_Keybind  keybind = {
+    "HUD Free Screenshot", L"Num -",
+     false, false, false, VK_OEM_MINUS
+  };
+} static __FAR_HUDLESS;
+
+struct far_cam_state_s
+{
+  SK_Keybind freelook_binding = {
+    "Toggle Camera Freelook Mode", L"Num 5",
+      false, false, false, VK_NUMPAD5
+  };
+
+  // Memory addresses courtesy of Idk31 and Smithfield
+  //  Ptr at  { F3 44 0F 11 88 74 02 00 00 89 88 84 02 00 00 }  +  4
+  vec3_t* pCamera    = reinterpret_cast <vec3_t *> (0x141605400);//0x1415EB950;
+  vec3_t* pLook      = reinterpret_cast <vec3_t *> (0x141605410);//0x1415EB960;
+  float*  pRoll      = reinterpret_cast <float  *> (0x141415B90);//1415EB990;
+
+  vec3_t  fwd   = { 0.0F, 0.0F, 0.0F },
+          right = { 0.0F, 0.0F, 0.0F },
+          up    = { 0.0F, 0.0F, 0.0F };
+
+  bool center_lock = false,
+       focus_lock  = false;
+
+  SK_Keybind center_binding {
+     "Camera Center Lock Toggle", L"Num /",
+     true, true, false, VK_DIVIDE
+  };
+
+  SK_Keybind focus_binding {
+     "Camera Focus Lock Toggle", L"Ctrl+Shift+F11",
+     true, true, false, VK_F11
+  };
+
+  bool toggleCenterLock (void) {
+    // { 0x0F, 0xC6, 0xC0, 0x00, 0x0F, 0x5C, 0xF1, 0x0F, 0x59, 0xF0, 0x0F, 0x58, 0xCE }                    -0x7 = Center Lock
+    if (center_lock) SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4d5729 0F0112FCD00D290F");
+    else             SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4d5729 0F90909090909090");
+
+    //4cdc89
+
+    return (center_lock = (! center_lock));
+  }
+
+  bool toggleFocusLock (void)
+  {
+    // Center Lock - C1
+    if (focus_lock) SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4D5668 850112FDA10D290F");
+    else            SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4D5668 8590909090909090");
+
+    return (focus_lock = (! focus_lock));
+  }
+} static far_cam;
+
+// (Presumable) Size of compute shader workgroup
+UINT   __FAR_GlobalIllumWorkGroupSize =   128;
+bool   __FAR_GlobalIllumCompatMode    =  true;
+
+struct {
+  int  width   =    -1; // Set at startup from user prefs, never changed
+  int  skip    =     0;
+
+  bool disable = false;
+  bool active  = false;
+} far_bloom;
+
+struct {
+  int  width           =    -1; // Set at startup from user prefs, never changed
+  int  height          =    -1; // Set at startup from user prefs, never changed
+
+  bool active          = false;
+
+  bool disable         = false;
+  bool fix_motion_blur = true;
+} far_ao;
+
+bool                      SK_FAR_PlugInCfg         (void);
+
+HRESULT
+WINAPI
+SK_FAR_CreateBuffer (
+  _In_           ID3D11Device            *This,
+  _In_     const D3D11_BUFFER_DESC       *pDesc,
+  _In_opt_ const D3D11_SUBRESOURCE_DATA  *pInitialData,
+  _Out_opt_      ID3D11Buffer           **ppBuffer )
+{
+  D3D11_SUBRESOURCE_DATA new_data =
+    ( (pInitialData != nullptr)  ?  (*pInitialData)  :
+                                      D3D11_SUBRESOURCE_DATA { } );
+
+  D3D11_BUFFER_DESC      new_desc =
+    ( (pDesc        != nullptr)  ?  (*pDesc)         :
+                                      D3D11_BUFFER_DESC      { } );
+
+
+  struct far_light_volume_s {
+    float world_pos    [ 4];
+    float world_to_vol [16];
+    float half_extents [ 4];
+  } static new_lights  [128] = { };
+
+  // Global Illumination (DrDaxxy)
+  if ( pDesc != nullptr && pDesc->StructureByteStride == sizeof (far_light_volume_s)       &&
+                           pDesc->ByteWidth           == sizeof (far_light_volume_s) * 128 &&
+                           (pDesc->BindFlags           & D3D11_BIND_SHADER_RESOURCE) ==
+                                                         D3D11_BIND_SHADER_RESOURCE )
+  {
+    new_desc.ByteWidth =
+      sizeof (far_light_volume_s) * std::max (1U, __FAR_GlobalIllumWorkGroupSize);
+
+    // New Stuff for 0.6.0
+    // -------------------
+    //
+    //  >> Project small lights to infinity and leave large lights lit <<
+    //
+    if (pInitialData != nullptr && pInitialData->pSysMem != nullptr)
+    {
+      auto* lights =
+        static_const_cast <far_light_volume_s *, void *> (pInitialData->pSysMem);
+
+      ZeroMemory ( new_lights, pDesc->ByteWidth );
+
+      if (__FAR_GlobalIllumWorkGroupSize != 0)
+      {
+        CopyMemory ( new_lights,
+                         lights,
+             sizeof (far_light_volume_s) * __FAR_GlobalIllumWorkGroupSize );
+
+        if (game_state.isSteam () || game_state.isSteam2021 ())
+        {
+          // This code is bloody ugly, but it works ;)
+          for (UINT i = 0; i < std::min (__FAR_GlobalIllumWorkGroupSize, 128U); i++)
+          {
+            float light_pos [4] = { lights [i].world_pos [0], lights [i].world_pos [1],
+                                    lights [i].world_pos [2], lights [i].world_pos [3] };
+
+            glm::vec4   cam_pos_world ( light_pos [0] - (reinterpret_cast <float *> (far_cam.pCamera)) [0],
+                                        light_pos [1] - (reinterpret_cast <float *> (far_cam.pCamera)) [1],
+                                        light_pos [2] - (reinterpret_cast <float *> (far_cam.pCamera)) [2],
+                                                     1.0f );
+
+            glm::mat4x4 world_mat ( lights [i].world_to_vol [ 0], lights [i].world_to_vol [ 1], lights [i].world_to_vol [ 2], lights [i].world_to_vol [ 3],
+                                    lights [i].world_to_vol [ 4], lights [i].world_to_vol [ 5], lights [i].world_to_vol [ 6], lights [i].world_to_vol [ 7],
+                                    lights [i].world_to_vol [ 8], lights [i].world_to_vol [ 9], lights [i].world_to_vol [10], lights [i].world_to_vol [11],
+                                    lights [i].world_to_vol [12], lights [i].world_to_vol [13], lights [i].world_to_vol [14], lights [i].world_to_vol [15] );
+
+            glm::vec4   test = world_mat * cam_pos_world;
+
+            if ( ( fabs (lights [i].half_extents [0]) <= fabs (test.x) * __FAR_MINIMUM_EXT ||
+                   fabs (lights [i].half_extents [1]) <= fabs (test.y) * __FAR_MINIMUM_EXT ||
+                   fabs (lights [i].half_extents [2]) <= fabs (test.z) * __FAR_MINIMUM_EXT )  /* && ( fabs (lights [i].half_extents [0]) > 0.0001f ||
+                                                                                                      fabs (lights [i].half_extents [1]) > 0.0001f ||
+                                                                                                      fabs (lights [i].half_extents [2]) > 0.0001f ) */ )
+            {
+              // Degenerate light volume
+              new_lights [i].half_extents [0] = 0.0F;
+              new_lights [i].half_extents [1] = 0.0F;
+              new_lights [i].half_extents [2] = 0.0F;
+
+              // Project to infinity (but not beyond, because that makes no sense)
+              new_lights [i].world_pos [0] = 0.0F; new_lights [i].world_pos [1] = 0.0F;
+              new_lights [i].world_pos [2] = 0.0F; new_lights [i].world_pos [3] = 0.0F;
+            }
+          }
+        }
+      }
+
+      new_data.pSysMem = static_cast <void *> (new_lights);
+
+      pInitialData = &new_data;
+    }
+
+    pDesc = &new_desc;
+  }
+
+  return
+    _D3D11Dev_CreateBuffer_Original (This, pDesc, pInitialData, ppBuffer);
+}
+
+HRESULT
+WINAPI
+SK_FAR_CreateShaderResourceView (
+  _In_           ID3D11Device                     *This,
+  _In_           ID3D11Resource                   *pResource,
+  _In_opt_ const D3D11_SHADER_RESOURCE_VIEW_DESC  *pDesc,
+  _Out_opt_      ID3D11ShaderResourceView        **ppSRView )
+{
+  D3D11_SHADER_RESOURCE_VIEW_DESC new_desc =
+    ( pDesc != nullptr ?
+                *pDesc : D3D11_SHADER_RESOURCE_VIEW_DESC { } );
+
+  // Global Illumination (DrDaxxy)
+  if ( pDesc != nullptr && pDesc->ViewDimension        == D3D_SRV_DIMENSION_BUFFEREX &&
+                           pDesc->BufferEx.NumElements == 128 )
+  {
+    if (! __FAR_GlobalIllumCompatMode)
+      return D3D11Dev_CreateShaderResourceView_Original (This, pResource, pDesc, ppSRView);
+
+    SK_ComPtr <ID3D11Buffer> pBuf;
+
+    if ( SUCCEEDED (
+           pResource->QueryInterface <ID3D11Buffer> (&pBuf)
+         )
+       )
+    {
+      D3D11_BUFFER_DESC buf_desc;
+
+      pBuf->GetDesc (&buf_desc);
+
+      if (buf_desc.ByteWidth    == 96 * std::max (1U, __FAR_GlobalIllumWorkGroupSize))
+        new_desc.BufferEx.NumElements = std::max (1U, __FAR_GlobalIllumWorkGroupSize);
+
+      pDesc = &new_desc;
+    }
+  }
+
+  HRESULT hr =
+    _D3D11Dev_CreateShaderResourceView_Original (This, pResource, pDesc, ppSRView);
+
+  return hr;
+}
+
+
+enum class SK_FAR_WaitBehavior
+{
+  Sleep = 0x1,
+  Busy  = 0x2
+};
+
+SK_FAR_WaitBehavior wait_behavior (SK_FAR_WaitBehavior::Sleep);
+=======
+#include <SpecialK/plugin/plugin_manager.h>
+
+// FAR's plugin.json, as its releases ship it, and how Special K installs it when it is
+//   missing: in the background while the game runs, then into the running game (the
+//     game's start-up does not wait for a download). FAR is a boot-stage plug-in, as it
+//       sets the game's window up before its swap chain, so a notification asks for a
+//         restart for that part. The signing key must match the one FAR's releases are
+//           signed with.
+static constexpr const char* far_plugin_json =
+  "{\n"
+  "  \"name\":        \"FAR\",\n"
+  "  \"title\":       \"FAR (Fix Automata Rendering)\",\n"
+  "  \"publisher\":   \"Special K\",\n"
+  "  \"dll\":         \"FAR64.dll\",\n"
+  "  \"scope\":       \"game\",\n"
+  "  \"games\":       [ { \"platform\": \"steam\", \"id\": \"524220\" },\n"
+  "                   { \"platform\": \"xbox\",  \"id\": \"39EA002F.NieRAutomataPC\" } ],\n"
+  "  \"load_stage\":  \"boot\",\n"
+  "  \"loader_lock_safe\": true,\n"
+  "  \"api\":         { \"major\": 1, \"min_minor\": 0 },\n"
+  "  \"update\":      { \"manifest\": \"https://github.com/SpecialKO/FAR/releases/latest/download/version.ini\",\n"
+  "                   \"signing_key\": \"uz//gMmjC+/Z9TfAS6MtBWuuwGZTYEJUBQZV8cl3TxHefddat430sQsJEw1OWGqgAi5IkKUYLDITTVhriJT8cg==\" },\n"
+  "  \"live_reload\": true,\n"
+  "  \"auto_install\": \"live\"\n"
+  "}\n";
+>>>>>>>
+
+void
+SK_NieRAutomata_InitPlugin (void)
+{
+  SK_PlugInManager_AddCatalogEntry (far_plugin_json);
+}

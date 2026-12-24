@@ -241,6 +241,8 @@ To fix a conflict:
 | `feat/d3d10-prototype` + `feat/nier-automata-far-plugin` | `SpecialK.vcxproj`, the `ClInclude` list before `imgui_d3d11.h` | Keep the new `imgui_d3d10.h` entry and drop `include\SpecialK\plugin\nier.h`, which the FAR branch deletes |
 | `feat/external-plugin-architecture` + upstream `main` | `SpecialK.def`, after `SKX_SetPluginName` | Keep both exports: `SKX_GetPlugInAPI`, then `SKX_CreateNotification` |
 | `feat/external-plugin-architecture` + `improve/d3d9-skip-dxgi-hooks` | `src/input/dinput8.cpp`, the includes after `stdafx.h` | Keep both: `plugin/plugin_api.h`, then `render/dxgi/dxgi_util.h` |
+| `feat/nier-automata-far-plugin` + upstream `main` | `src/plugins/nier.cpp`, the whole built-in plug-in | Keep the FAR branch's version, which deletes the code that upstream's v145 build fix touches |
+| `fix/vulkan-bridge-prompt-loop` + upstream `main` | `src/render/render_backend.cpp`, the VulkanBridge prompt in `SK_VK_CreateInstance` | Keep upstream's bridge state checks, but save with the branch's `SK_SaveConfig ()` instead of `save_async ()` |
 
 When resolving by hand on Windows, edit with something that keeps the files'
 CRLF line endings. Git Bash's `sed -i` silently converts them to LF unless
