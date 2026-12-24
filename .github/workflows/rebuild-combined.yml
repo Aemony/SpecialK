@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild, compile and re-upload the release even if nothing changed
+        description: Compile and re-upload the release even if combined is already released
         type: boolean
         default: false
 
@@ -39,7 +39,7 @@ jobs:
           ref: automation
           fetch-depth: 0
 
-      # Hash of everything the result depends on; an unchanged hash skips the run.
+      # Hash of everything the result depends on; an unchanged hash skips a scheduled run.
       - name: Fingerprint inputs
         id: fp
         run: |
@@ -49,18 +49,20 @@ jobs:
           } | tee "$RUNNER_TEMP/inputs.txt"
           echo "key=combined-inputs-$(sha256sum "$RUNNER_TEMP/inputs.txt" | cut -c1-40)" >> "$GITHUB_OUTPUT"
 
-      - name: Check whether these inputs were already built
+      # Restores attempt.txt from the newest attempt at these inputs, if any: its
+      # outcome and the URL of its run. Runs started by hand always try again.
+      - name: Check whether these inputs were already tried
         id: seen
-        if: ${{ !inputs.force }}
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/inputs.txt
-          key: ${{ steps.fp.outputs.key }}
-          lookup-only: true
+          path: ${{ runner.temp }}/attempt.txt
+          key: ${{ steps.fp.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.fp.outputs.key }}-
 
       - name: Rebuild
         id: rebuild
-        if: steps.seen.outputs.cache-hit != 'true'
+        if: steps.seen.outputs.cache-matched-key == ''
         env:
           PUSH: '1'
           GIT_AUTHOR_NAME: github-actions[bot]
@@ -70,13 +72,21 @@ jobs:
         run: bash rebuild.sh
 
       # Saved even after a failed rebuild, so an unresolved conflict fails once
-      # instead of every hour. A change to any input (or a forced run) retries.
+      # instead of every hour. A change to any input (or a run by hand) retries.
+      # Caches can't be overwritten, so each attempt gets its own key.
+      - name: Note the outcome
+        id: outcome
+        if: always() && (steps.rebuild.outcome == 'success' || steps.rebuild.outcome == 'failure')
+        env:
+          OUTCOME: ${{ steps.rebuild.outcome }}
+        run: echo "$OUTCOME $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/attempt.txt"
+
       - name: Remember these inputs
-        if: always() && steps.seen.outputs.cache-hit != 'true' && steps.rebuild.outcome != 'skipped'
+        if: always() && steps.outcome.outcome == 'success'
         uses: actions/cache/save@v6
         with:
-          path: ${{ runner.temp }}/inputs.txt
-          key: ${{ steps.fp.outputs.key }}
+          path: ${{ runner.temp }}/attempt.txt
+          key: ${{ steps.fp.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Every build of combined is released under the tag frostedk-<sha8>. If the
       # current combined already has one, link to it instead of building again.
@@ -96,17 +106,30 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-          if url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url 2>/dev/null); then
-            echo "url=$url" >> "$GITHUB_OUTPUT"
+          url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq .url 2>/dev/null) || url=""
+          [ -z "$url" ] || echo "url=$url" >> "$GITHUB_OUTPUT"
+
+          # Only a skipped run gets here with a failed attempt: combined is then
+          # still the last good state, without the newest changes.
+          last=""; last_run=""
+          [ ! -f "$RUNNER_TEMP/attempt.txt" ] || read -r last last_run < "$RUNNER_TEMP/attempt.txt"
+
+          if [ "$last" = failure ]; then
+            echo "::warning title=Out of date::$TARGET is still at ${sha:0:8}: rebuilding it with the current inputs failed in $last_run, and nothing changed since. Fix that, or run the workflow by hand to try again."
+            {
+              echo "### ⚠️ Out of date"
+              echo "\`$TARGET\` is still at \`${sha:0:8}\`: rebuilding it with the current inputs [failed]($last_run), and nothing changed since."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$url" ]; then
             echo "::notice title=Already built::$TARGET at ${sha:0:8} is already released: $url"
             {
               echo "### ✅ Already built"
               echo "\`$TARGET\` at \`${sha:0:8}\` is already released as [$tag]($url)."
             } >> "$GITHUB_STEP_SUMMARY"
-          elif [ "${{ steps.rebuild.outcome }}" != "success" ] && [ "${{ inputs.force }}" != "true" ]; then
+          elif [ "${{ steps.rebuild.outcome }}" != "success" ]; then
             # Nothing changed since the last attempt, which therefore must have
             # failed to compile or release; don't retry (and email) every hour.
-            echo "::warning title=No release::$TARGET at ${sha:0:8} has no release and nothing changed since the last attempt. Run the workflow with 'force' to try again."
+            echo "::warning title=No release::$TARGET at ${sha:0:8} has no release and nothing changed since the last attempt. Run the workflow by hand to try again."
           fi
 
   # Pushes made with GITHUB_TOKEN never trigger other workflows, so the fork's

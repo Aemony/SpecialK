@@ -65,7 +65,9 @@ commit to it. Fix things on the source branch they belong to.
   changed, and it pushes only when the resulting content differs from
   `combined`.
 - **On demand.** Go to *Actions → Build Frosted K → Run workflow*. Tick
-  *force* to rebuild even when nothing changed.
+  *force* to also compile again when the result is already released. Unlike
+  the hourly run, a run started by hand always merges again, even when nothing
+  changed since a failed attempt.
 
 You do not need to sync `main` for `combined` to pick up upstream changes,
 because the Action fetches upstream directly.
@@ -97,7 +99,7 @@ the version string), `SLUG` (file names) and `TAG_PREFIX` (tags).
 - **No release, nothing changed:** if the current `combined` has no release
   and no input changed since the last attempt, the last compile or publish
   must have failed. The run only warns, so you don't get an email every hour.
-  Run the workflow with *force* to try again.
+  Run the workflow by hand to try again.
 - **Forced run:** compiles again and replaces the assets and notes of the
   existing release.
 
@@ -210,7 +212,8 @@ same bug isn't detected.
 Known conflicts are resolved automatically from [`rr-cache/`](rr-cache), using
 git's `rerere`. A new conflict makes the run fail. The run's summary shows the
 conflicting diff, and GitHub emails you about the failure. The same inputs are
-not retried every hour.
+not retried every hour; until something changes, the hourly runs only warn that
+`combined` is out of date and link to the failed run.
 
 To fix a conflict:
 
