@@ -240,6 +240,7 @@ To fix a conflict:
 
 | Branches | File | Resolution |
 |---|---|---|
+| `feat/d3d9-texmod` + upstream `main` | `src/render/d3d9/d3d9.cpp`, the end of `SK_D3D9_HookDeviceAndSwapchain` | Keep both calls: `SK_D3D9_RetargetShimmedHooks (pDevice)`, then `SK_D3D9_HookSetTextureVariant (pDevice)` |
 | `feat/d3d9-texmod` + `improve/d3d9-skip-dxgi-hooks` | `src/diagnostics/load_library.cpp`, `SK_TraceLoadLibrary` before the `hCallingMod != SK_GetDLL ()` block | Keep both: the `SK_D3D9_HookD3DX9 (true)` call, then the DXGI application-load check |
 | `feat/d3d10-prototype` + `feat/nier-automata-far-plugin` | `SpecialK.vcxproj`, the `ClInclude` list before `imgui_d3d11.h` | Keep the new `imgui_d3d10.h` entry and drop `include\SpecialK\plugin\nier.h`, which the FAR branch deletes |
 | `feat/external-plugin-architecture` + upstream `main` | `SpecialK.def`, after `SKX_SetPluginName` | Keep both exports: `SKX_GetPlugInAPI`, then `SKX_CreateNotification` |
