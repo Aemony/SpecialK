@@ -2,7 +2,7 @@
 
 #define SK_YEAR  26
 #define SK_MONTH 12
-#define SK_DATE  27
+#define SK_DATE  28
 #define SK_REV_N 2
 #define SK_REV   2
 

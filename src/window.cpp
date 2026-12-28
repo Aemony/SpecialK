@@ -1,6 +1,4 @@
-﻿// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
-/**
+﻿/**
 * This file is part of Special K.
 *
 * Special K is free software : you can redistribute it
@@ -8247,6 +8245,10 @@ SK_MakeWindowHook (WNDPROC class_proc, WNDPROC wnd_proc, HWND hWnd)
   {
     SK_GetCurrentRenderBackend ().windows.unreal = true;
 
+    // If the UE "plugin" ever does anything more than workaround UE's
+    extern void SK_UE_HookCrashReporter (void); // plugins/unreal.cpp
+                SK_UE_HookCrashReporter ();
+
     DisableProcessWindowsGhosting ();
 
     SK_ReShade_HasRenoDX ();
@@ -9061,6 +9063,8 @@ bool
 WINAPI
 SK_DWM_HideWindow (HWND hWnd)
 {
+  SK_ShowWindowAsync (hWnd, SW_HIDE);
+
   BOOL bCloak = TRUE;
 
   // Statically imported, so that nothing has to be loaded while crashing / exiting
