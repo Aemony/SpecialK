@@ -25,6 +25,89 @@
 
 SK_LazyGlobal <sk::ParameterFactory> g_ParameterFactory;
 
+struct SK_ParameterRegistry
+{
+  std::mutex                                                  lock;
+  std::unordered_map <const void*,           sk::iParameter*> variables;
+  std::unordered_map <const sk::iParameter*, std::wstring>    descriptions;
+};
+
+SK_LazyGlobal <SK_ParameterRegistry> SK_Parameters;
+
+void
+sk::iParameter::describe (const wchar_t* description)
+{
+  std::scoped_lock <std::mutex>
+        scope_lock (SK_Parameters->lock);
+
+  if (description != nullptr)
+    SK_Parameters->descriptions [this] = description;
+}
+
+const std::wstring&
+sk::iParameter::get_description (void) const
+{
+  static const std::wstring none;
+
+  std::scoped_lock <std::mutex>
+        scope_lock (SK_Parameters->lock);
+
+  const auto it =
+    SK_Parameters->descriptions.find (this);
+
+  return it != SK_Parameters->descriptions.cend () ? it->second : none;
+}
+
+void
+sk::iParameter::remember (const void* variable)
+{
+  // Only global variables of this DLL, such as those in config. Others may not exist anymore when somebody
+  //   looks them up, and something else can be at the same address by then.
+  const auto base =
+    reinterpret_cast <uintptr_t> (SK_GetDLL ());
+
+  if (base == 0)
+    return;
+
+  const auto* nt_headers =
+    reinterpret_cast <const IMAGE_NT_HEADERS *> (
+      base + reinterpret_cast <const IMAGE_DOS_HEADER *> (base)->e_lfanew
+    );
+
+  const auto address =
+    reinterpret_cast <uintptr_t> (variable);
+
+  if (address < base || address >= base + nt_headers->OptionalHeader.SizeOfImage)
+    return;
+
+  std::scoped_lock <std::mutex>
+        scope_lock (SK_Parameters->lock);
+
+  SK_Parameters->variables [variable] = this;
+}
+
+sk::iParameter*
+sk::iParameter::find (const void* variable)
+{
+  std::scoped_lock <std::mutex>
+        scope_lock (SK_Parameters->lock);
+
+  const auto it =
+    SK_Parameters->variables.find (variable);
+
+  return it != SK_Parameters->variables.cend () ? it->second : nullptr;
+}
+
+std::vector <std::pair <const void*, sk::iParameter*>>
+sk::iParameter::get_all (void)
+{
+  std::scoped_lock <std::mutex>
+        scope_lock (SK_Parameters->lock);
+
+  return
+    { SK_Parameters->variables.cbegin (), SK_Parameters->variables.cend () };
+}
+
 // Read value from INI
 bool
 sk::iParameter::load (void)
@@ -139,6 +222,8 @@ sk::ParameterInt::store_str (const std::wstring& str)
 bool
 sk::ParameterInt::load (int& ref)
 {
+  remember (&ref);
+
   bool bRet =
     iParameter::load ();
 
@@ -208,6 +293,8 @@ sk::ParameterInt64::store_str (const std::wstring& str)
 bool
 sk::ParameterInt64::load (int64_t& ref)
 {
+  remember (&ref);
+
   bool bRet =
     iParameter::load ();
 
@@ -400,6 +487,8 @@ sk::ParameterBool::store_str (const std::wstring& str)
 bool
 sk::ParameterBool::load (bool& ref)
 {
+  remember (&ref);
+
   bool bRet =
     iParameter::load ();
 
@@ -474,6 +563,8 @@ sk::ParameterFloat::store_str (const std::wstring& str)
 bool
 sk::ParameterFloat::load (float& ref)
 {
+  remember (&ref);
+
   bool bRet =
     iParameter::load ();
 
@@ -550,6 +641,8 @@ sk::ParameterStringW::store_str (const std::wstring& str)
 bool
 sk::ParameterStringW::load (std::wstring& ref)
 {
+  remember (&ref);
+
   bool bRet =
     iParameter::load ();
 
@@ -639,6 +732,8 @@ sk::ParameterVec2f::store_str (const std::wstring& str)
 bool
 sk::ParameterVec2f::load (ImVec2& ref)
 {
+  remember (&ref);
+
   const bool bRet =
     iParameter::load ();
 

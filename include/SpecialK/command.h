@@ -284,6 +284,10 @@ interface SK_ICommandProcessor
   virtual SK_ICommandResult ProcessCommandLine      (const char* szCommandLine);
   virtual SK_ICommandResult ProcessCommandFormatted (const char* szCommandFormat, ...);
 
+  // Names of all console variables, by the address of what they change
+  std::unordered_map <const void*, std::string>
+                            GetVariableNames        (void);
+
 
 protected:
 private:

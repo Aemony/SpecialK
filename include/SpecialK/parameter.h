@@ -70,9 +70,22 @@ public:
   // Returns true if a key exists but has no value
   virtual bool empty (void);
 
+  const std::wstring& get_section     (void) const noexcept { return ini_section; }
+  const std::wstring& get_key         (void) const noexcept { return ini_key;     }
+  const std::wstring& get_description (void) const;
+
+  // The parameter whose value was last loaded into a variable, or nullptr
+  static       iParameter* find    (const void* variable);
+  static std::vector <std::pair <const void*, iParameter*>>
+                           get_all (void);
+
+  void describe (const wchar_t* description);
+
   std::type_index          type_;
 
 protected:
+  void remember (const void* variable);
+
 private:
   iSK_INI*                 ini;
   std::wstring             ini_section;
@@ -247,8 +260,6 @@ public:
   template <typename T>
               iParameter* create_parameter (const wchar_t* name)
   {
-    UNREFERENCED_PARAMETER (name);
-
     std::scoped_lock <std::mutex> _scope_lock (lock);
 
     const std::type_index typ_idx =
@@ -304,6 +315,8 @@ public:
 
     else
       SK_ReleaseAssert (! L"Unknown Parameter Type");
+
+    params.back ()->describe (name);
 
     return params.back ().get ();
   }
