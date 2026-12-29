@@ -792,6 +792,12 @@
     <ClInclude Include="include\SpecialK\control_panel\window.h">
       <Filter>Header Files\Control Panel</Filter>
     </ClInclude>
+    <ClInclude Include="include\SpecialK\control_panel\layout.h">
+      <Filter>Header Files\Control Panel</Filter>
+    </ClInclude>
+    <ClInclude Include="include\SpecialK\control_panel\search.h">
+      <Filter>Header Files\Control Panel</Filter>
+    </ClInclude>
     <ClInclude Include="include\SpecialK\input\dinput8_backend.h">
       <Filter>Header Files\Backends\Input\DirectInput</Filter>
     </ClInclude>
@@ -3474,6 +3480,12 @@
       <Filter>Source Files\Control Panel</Filter>
     </ClCompile>
     <ClCompile Include="src\control_panel\cfg_opengl.cpp">
+      <Filter>Source Files\Control Panel</Filter>
+    </ClCompile>
+    <ClCompile Include="src\control_panel\layout.cpp">
+      <Filter>Source Files\Control Panel</Filter>
+    </ClCompile>
+    <ClCompile Include="src\control_panel\search.cpp">
       <Filter>Source Files\Control Panel</Filter>
     </ClCompile>
     <ClCompile Include="src\control_panel\cfg_osd.cpp">

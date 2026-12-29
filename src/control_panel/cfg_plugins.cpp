@@ -22,6 +22,7 @@
 **/
 
 #include <SpecialK/stdafx.h>
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/control_panel/plugins.h>
 #include <imgui/imfilebrowser.h>
 
@@ -95,6 +96,12 @@ SK_ImGui_PlugInSelector (iSK_INI* ini, const std::string& name, const wchar_t* p
   std::string hash_name  = name + "##PlugIn";
   std::string hash_load  = "Load Order##";
               hash_load += name;
+
+  // The position of the second item depends on the first one
+  SK::ControlPanel::Search::Unit
+      unit (name.c_str (), "plug-in load order early lazy");
+  if (! unit)
+    return false;
 
   float cursor_x =
     ImGui::GetCursorPosX ();

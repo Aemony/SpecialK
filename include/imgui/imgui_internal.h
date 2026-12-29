@@ -3443,6 +3443,80 @@ extern const char*  ImGuiTestEngine_FindItemDebugLabel(ImGuiContext* ctx, ImGuiI
 
 //-----------------------------------------------------------------------------
 
+//-----------------------------------------------------------------------------
+// XXX: Special K Addition
+//
+//   Lets the control panel leave out items that are not on its current page or don't match its search, without
+//     changes to the code that draws them. Items return as if the window was collapsed, see src/control_panel/search.cpp
+//
+//   Only has an effect in one window, others and all popups are drawn as usual.
+//-----------------------------------------------------------------------------
+
+#define SK_ImGuiHoveredFlags_NoIndexing (1 << 30) // Never true for the sake of collecting tooltips, for checks that lead to an action
+
+struct SK_ImGui_ItemFilter
+{
+    ImGuiWindow*    Window;         // The window with items to leave out, or NULL
+    bool            Indexing;       // The text of all items is collected in this frame, including their tooltips
+    int             Nested;         // > 0 inside an item that is made of others
+};
+extern SK_ImGui_ItemFilter SK_ImGui_Filter;
+
+inline bool SK_ImGui_IsFiltering()  { return SK_ImGui_Filter.Window != NULL && SK_ImGui_Filter.Window == GImGui->CurrentWindow && SK_ImGui_Filter.Nested == 0; }
+inline bool SK_ImGui_IsIndexing()   { return SK_ImGui_IsFiltering() && SK_ImGui_Filter.Indexing; }
+
+bool SK_ImGui_SkipItemEx(const char* label, const void* value, const char* details);
+bool SK_ImGui_SkipTextEx(const char* text, const char* text_end);
+bool SK_ImGui_SkipLayoutEx(bool item);
+bool SK_ImGui_SkipHeadingEx(const char* label);
+bool SK_ImGui_SkipHeaderEx(ImGuiID id, ImGuiTreeNodeFlags* flags, const char* label, const char* label_end, bool* is_open);
+bool SK_ImGui_EnterHeaderEx(bool is_open);
+bool SK_ImGui_SkipSameLineEx();
+bool SK_ImGui_SkipColumnsEx(bool* border);
+void SK_ImGui_EnterGroupEx();
+bool SK_ImGui_SkipGroupEx();
+bool SK_ImGui_SkipChildEx(ImGuiID id);
+bool SK_ImGui_SkipEndChildEx();
+bool SK_ImGui_WantsTooltipEx(ImGuiHoveredFlags flags);
+bool SK_ImGui_BeginTooltipTextEx();
+bool SK_ImGui_EndTooltipTextEx();
+void SK_ImGui_SetItemValueEx(const void* value);
+void SK_ImGui_AddItemDetailsEx(const char* details);
+void SK_ImGui_LayoutMovedEx();
+void SK_ImGui_HighlightTextEx(ImDrawList* draw_list, const ImVec2& pos, const char* text, const char* text_end);
+
+// These return true if the caller has to return without drawing anything
+inline bool SK_ImGui_SkipItem(const char* label, const void* value = NULL, const char* details = NULL)  { return SK_ImGui_IsFiltering() && SK_ImGui_SkipItemEx(label, value, details); }
+inline bool SK_ImGui_SkipText(const char* text, const char* text_end = NULL)                            { return SK_ImGui_IsFiltering() && SK_ImGui_SkipTextEx(text, text_end); }
+inline bool SK_ImGui_SkipLayout()                                                                       { return SK_ImGui_IsFiltering() && SK_ImGui_SkipLayoutEx(true); }
+inline bool SK_ImGui_SkipAlignment()                                                                    { return SK_ImGui_IsFiltering() && SK_ImGui_SkipLayoutEx(false); }
+inline bool SK_ImGui_SkipHeading(const char* label)                                                     { return SK_ImGui_IsFiltering() && SK_ImGui_SkipHeadingEx(label); }
+inline bool SK_ImGui_SkipHeader(ImGuiID id, ImGuiTreeNodeFlags* flags, const char* label, const char* label_end, bool* is_open) { return SK_ImGui_IsFiltering() && SK_ImGui_SkipHeaderEx(id, flags, label, label_end, is_open); }
+inline bool SK_ImGui_EnterHeader(bool is_open)                                                          { return SK_ImGui_IsFiltering() ? SK_ImGui_EnterHeaderEx(is_open) : is_open; }
+inline bool SK_ImGui_SkipSameLine()                                                                     { return SK_ImGui_IsFiltering() && SK_ImGui_SkipSameLineEx(); }
+inline bool SK_ImGui_SkipColumns(bool* border = NULL)                                                   { return SK_ImGui_IsFiltering() && SK_ImGui_SkipColumnsEx(border); }
+inline void SK_ImGui_EnterGroup()                                                                       { if (SK_ImGui_IsFiltering()) SK_ImGui_EnterGroupEx(); }
+inline bool SK_ImGui_SkipGroup()                                                                        { return SK_ImGui_IsFiltering() && SK_ImGui_SkipGroupEx(); }
+inline bool SK_ImGui_SkipChild(ImGuiID id)                                                              { return SK_ImGui_IsFiltering() && SK_ImGui_SkipChildEx(id); }
+inline bool SK_ImGui_SkipEndChild()                                                                     { return SK_ImGui_IsFiltering() && SK_ImGui_SkipEndChildEx(); }
+inline bool SK_ImGui_WantsTooltip(ImGuiHoveredFlags flags)                                              { return SK_ImGui_IsIndexing() && SK_ImGui_WantsTooltipEx(flags); }
+inline bool SK_ImGui_BeginTooltipText()                                                                 { return SK_ImGui_IsIndexing() && SK_ImGui_BeginTooltipTextEx(); }
+inline bool SK_ImGui_EndTooltipText()                                                                   { return SK_ImGui_IsIndexing() && SK_ImGui_EndTooltipTextEx(); }
+inline void SK_ImGui_SetItemValue(const void* value)                                                    { if (SK_ImGui_IsFiltering()) SK_ImGui_SetItemValueEx(value); }
+inline void SK_ImGui_AddItemDetails(const char* details)                                                { if (SK_ImGui_IsIndexing()) SK_ImGui_AddItemDetailsEx(details); }
+inline void SK_ImGui_LayoutMoved()                                                                      { if (SK_ImGui_Filter.Window != NULL && SK_ImGui_Filter.Window == GImGui->CurrentWindow) SK_ImGui_LayoutMovedEx(); }
+inline void SK_ImGui_HighlightText(ImDrawList* draw_list, const ImVec2& pos, const char* text, const char* text_end) { if (SK_ImGui_Filter.Window != NULL && SK_ImGui_Filter.Window == GImGui->CurrentWindow) SK_ImGui_HighlightTextEx(draw_list, pos, text, text_end); }
+
+// For items that are made of others, which belong to it
+struct SK_ImGui_ItemScope
+{
+    bool Skipped;
+    SK_ImGui_ItemScope(const char* label, const void* value = NULL, const char* details = NULL) { Skipped = SK_ImGui_SkipItem(label, value, details); SK_ImGui_Filter.Nested++; }
+    ~SK_ImGui_ItemScope()                                                                       { SK_ImGui_Filter.Nested--; }
+};
+
+//-----------------------------------------------------------------------------
+
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

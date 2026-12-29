@@ -36,6 +36,7 @@
 #include <SpecialK/control_panel/d3d9.h>
 //#include <SpecialK/control_panel/d3d12.h>
 #include <SpecialK/control_panel/input.h>
+#include <SpecialK/control_panel/layout.h>
 #include <SpecialK/control_panel/opengl.h>
 #include <SpecialK/control_panel/osd.h>
 #include <SpecialK/control_panel/notifications.h>
@@ -697,7 +698,7 @@ SK_ImGui_IsItemClicked (void)
   if (std::exchange (lastFrame, SK_GetFramesDrawn ()) != SK_GetFramesDrawn ())
                      lastActive = ImGui::GetKeyData (ImGuiKey_GamepadFaceDown)->DownDuration;
 
-  if (ImGui::IsItemHovered ())
+  if (ImGui::IsItemHovered (SK_ImGuiHoveredFlags_NoIndexing))
   {
     if (activated)
     {
@@ -715,7 +716,7 @@ SK_ImGui_IsItemRightClicked (void)
   if (ImGui::IsItemClicked (1))
     return true;
 
-  if (ImGui::IsItemHovered ())
+  if (ImGui::IsItemHovered (SK_ImGuiHoveredFlags_NoIndexing))
   {
     // Activate button held for >= .4 seconds -> right-click
     if (ImGui::GetKeyData (ImGuiKey_GamepadFaceDown)->DownDuration > 0.4f &&
@@ -2064,9 +2065,9 @@ SK_Display_ResolutionSelectUI (bool bMarkDirty)
       }
 
       SK_ImGui_AdjustCursor ();
-    }
 
-    config.utility.save_async ();
+      config.utility.save_async ();
+    }
 
     ImGui::SetItemTooltip ("Some engines may require a game restart to adjust to new aspect ratio.");
   }
@@ -3058,7 +3059,7 @@ DisplayModeMenu (bool windowed)
   if (! rb.fullscreen_exclusive)
   {
     // Prevent an invalid combination of states
-    if (config.window.fullscreen && (! config.window.borderless))
+    if (config.window.fullscreen && (! config.window.borderless) && (! SK::ControlPanel::Search::IsActive ()))
         config.window.borderless = true;
 
     mode      = config.window.borderless ? config.window.fullscreen ? 2 : 1 : 0;
@@ -3279,7 +3280,9 @@ SK_NV_LatencyControlPanel (void)
   }
 
   SK_ImGui_DrawConfig_Latency ();
-  SK_ImGui_DrawGraph_Latency  (false);
+
+  if (SK::ControlPanel::Search::Unit unit ("Latency Graph", "reflex render latency stages simulation driver queue"); unit)
+    SK_ImGui_DrawGraph_Latency (false);
 
   ImGui::TreePop ();
 }
@@ -3439,14 +3442,19 @@ SK_ImGui_ControlPanel (void)
       ImGui::SeparatorText ("Window Mode");
 
       DisplayModeMenu (windowed);
+    };
 
+  auto InterfaceMenu =
+    [&](void)
+    {
       ImGui::SeparatorText ("UI Settings");
       ImGui::MenuItem ("Display Mac-style Menu at Top", "", &config.imgui.use_mac_style_menu);
       ImGui::MenuItem ("Display Playtime in Title",     "", &config.platform.show_playtime);
 #if 0 // Pending removal
       ImGui::MenuItem ("Display Active Input APIs",     "", &config.imgui.show_input_apis);
 #else
-      config.imgui.show_input_apis = true;
+      if (! SK::ControlPanel::Search::IsActive ())
+        config.imgui.show_input_apis = true;
 #endif
 
       // This setting really needs to be hidden from users, but show it here if they happened
@@ -3458,8 +3466,56 @@ SK_ImGui_ControlPanel (void)
     };
 
 
-  auto SpecialK_Menu =
+  auto PowerMode =
     [&](void)
+    {
+      auto effective_power_mode =
+        SK_Power_GetCurrentEffectiveMode ();
+
+      if (SK_IsGameWindowActive ())
+      {
+        if ((int)effective_power_mode != EffectivePowerModeNone)
+        {
+          ImGui::BeginGroup  ();
+          ImGui::Text        (" Effective Power Mode:\t %hs",
+                              SK_Power_GetEffectiveModeStr (effective_power_mode));
+
+          if (effective_power_mode != EffectivePowerModeGameMode)
+          {
+            ImGui::SameLine ();
+            ImGui::Spacing  ();
+            ImGui::SameLine ();
+            ImGui::TextColored (ImVec4 (1.f, 1.f, 0.f, 1.f), ICON_FA_EXCLAMATION_TRIANGLE);
+            ImGui::EndGroup ();
+
+            ImGui::SetItemTooltip (
+                "For best performance:\r\n\t"
+                "Set 'Remember this is a game' in Windows Game Bar settings,"
+                " ensure that Windows Game Mode is On, and restart the game."
+            );
+          }
+
+          else
+          {
+            ImGui::SameLine ();
+            ImGui::Spacing  ();
+            ImGui::SameLine ();
+            ImGui::TextColored (ImVec4 (0.f, 1.f, 0.f, 1.f), ICON_FA_TACHOMETER_ALT);
+            ImGui::EndGroup ();
+          }
+        }
+      }
+    };
+
+  // The Display and HDR menus are on a page of the control panel, or in the menu bar at the top of the screen
+  enum class menu_e {
+    TopOfScreen,
+    InWindow,
+    HDRPage
+  };
+
+  auto SpecialK_Menu =
+    [&](menu_e menu)
     {
       static std::set <SK_ConfigSerializedKeybind *>
         monitor_keybinds = {
@@ -3473,7 +3529,7 @@ SK_ImGui_ControlPanel (void)
       // Keybinds made using a menu option must process their popups here
       for ( auto& binding : monitor_keybinds )
       {
-        if (binding->assigning)
+        if (binding->assigning && menu != menu_e::HDRPage)
         {
           if (! ImGui::IsPopupOpen (binding->bind_name))
             ImGui::OpenPopup (      binding->bind_name);
@@ -3493,7 +3549,7 @@ SK_ImGui_ControlPanel (void)
       }
 
 
-      if (ImGui::BeginMenu (ICON_FA_SAVE "  File"))
+      if (menu != menu_e::HDRPage && ImGui::BeginMenu (ICON_FA_SAVE "  File"))
       {
         static HMODULE hModReShade      = SK_ReShade_GetDLL ();
         static bool    bIsReShadeCustom =
@@ -3679,9 +3735,10 @@ SK_ImGui_ControlPanel (void)
         ImGui::EndMenu  ();
       }
 
-      if (ImGui::BeginMenu (ICON_FA_DESKTOP "  Display"))
+      if (menu == menu_e::TopOfScreen && ImGui::BeginMenu (ICON_FA_DESKTOP "  Display"))
       {
         DisplayMenu    ();
+        InterfaceMenu  ();
         ImGui::EndMenu ();
       }
       
@@ -4575,13 +4632,19 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
            //rb.isHDRActive() )//< This menu was originally shown only when HDR is
                                //    already on, but that turns out to be unintuitive
       {
-        if (ImGui::BeginMenu (ICON_FA_SUN "  HDR###CalibrateFromCPL"))
+        if (menu == menu_e::HDRPage)
+          HDRMenu ();
+
+        else if (menu == menu_e::TopOfScreen && ImGui::BeginMenu (ICON_FA_SUN "  HDR###CalibrateFromCPL"))
         {
           HDRMenu ();
 
           ImGui::EndMenu ();
         }
       }
+
+      if (menu == menu_e::HDRPage)
+        return;
 
       if (ImGui::BeginMenu (ICON_FA_QUESTION "  Help"))
       {
@@ -4943,50 +5006,18 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
         ImGui::EndMenu ();
       }
 
-      auto effective_power_mode =
-        SK_Power_GetCurrentEffectiveMode ();
-
-      if (SK_IsGameWindowActive ())
+      if (menu == menu_e::TopOfScreen)
       {
-        if ((int)effective_power_mode != EffectivePowerModeNone)
-        {
-          ImGui::SameLine    ();
-          ImGui::SeparatorEx (ImGuiSeparatorFlags_Vertical);
-          ImGui::SameLine    ();
-          ImGui::BeginGroup  ();
-          ImGui::Text        ("\tEffective Power Mode:\t %hs",
-                              SK_Power_GetEffectiveModeStr (effective_power_mode));
-
-          if (effective_power_mode != EffectivePowerModeGameMode)
-          {
-            ImGui::SameLine ();
-            ImGui::Spacing  ();
-            ImGui::SameLine ();
-            ImGui::TextColored (ImVec4 (1.f, 1.f, 0.f, 1.f), ICON_FA_EXCLAMATION_TRIANGLE);
-            ImGui::EndGroup ();
-
-            ImGui::SetItemTooltip (
-                "For best performance:\r\n\t"
-                "Set 'Remember this is a game' in Windows Game Bar settings,"
-                " ensure that Windows Game Mode is On, and restart the game."
-            );
-          }
-
-          else
-          {
-            ImGui::SameLine ();
-            ImGui::Spacing  ();
-            ImGui::SameLine ();
-            ImGui::TextColored (ImVec4 (0.f, 1.f, 0.f, 1.f), ICON_FA_TACHOMETER_ALT);
-            ImGui::EndGroup ();
-          }
-        }
+        ImGui::SameLine    ();
+        ImGui::SeparatorEx (ImGuiSeparatorFlags_Vertical);
+        ImGui::SameLine    ();
+        PowerMode          ();
       }
     };
 
   if (config.imgui.use_mac_style_menu)
   { if (     ImGui::BeginMainMenuBar())
-    {               SpecialK_Menu   ();
+    {               SpecialK_Menu   (menu_e::TopOfScreen);
                ImGui::EndMainMenuBar();
   } }
 
@@ -5021,11 +5052,6 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   }
 
          const char* szTitle = SK_ImGui_ControlPanelTitle ();
-  static       int     title_len
-             = int (
-  static_cast <float>
-   (ImGui::CalcTextSize (szTitle, nullptr, true).x)
-          * 1.075f / io.FontGlobalScale );
 
   static bool first_frame = true;
   bool        open        = true;
@@ -5055,63 +5081,20 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
                   ImGui::GetStyle ().ItemInnerSpacing.y );
 #endif
 
-  ImGuiStyle& style =
-    ImGui::GetStyle ();
+  using namespace SK::ControlPanel;
 
-  style.WindowTitleAlign =
-    ImVec2 (0.5f, 0.5f);
-
-  ImGuiStyle orig = style;
-
-  static float       fMinX      = 0.0f;
-  static float       fLastScale = 0.0f;
-  if (std::exchange (fLastScale, io.FontGlobalScale)
-                              != io.FontGlobalScale)
-  {
-    fMinX =
-      title_len * io.FontGlobalScale;
-  }
-
-  ImGui::SetNextWindowSizeConstraints (
-    ImVec2 (fMinX + io.FontGlobalScale * style.ItemSpacing.x * 1.5f,
-                      200.0f), ImVec2 ( 0.9f * io.DisplaySize.x,
-                                        0.9f * io.DisplaySize.y ) );
-
-  if (nav_usable)
-  {
-    ImGui::PushStyleColor (
-      ImGuiCol_Text,
-        (ImVec4&&)ImColor::HSV (
-          (float)               (current_time % 2800)/ 2800.f,
-            (.5f + (sin ((float)(current_time % 500) / 500.f)) * .5f) / 2.f,
-               1.f )
-    );
-  }
-  else
-    ImGui::PushStyleColor ( ImGuiCol_Text, ImVec4 (1.0f, 1.0f, 1.0f, 1.0f) );
-
-  ImGui::Begin (
-    szTitle, &open,
-      ImGuiWindowFlags_AlwaysAutoResize       | ImGuiWindowFlags_NoResize |
-      ImGuiWindowFlags_AlwaysUseWindowPadding |
-      ( config.imgui.use_mac_style_menu ? 0x00 :
-                                          ImGuiWindowFlags_MenuBar )
+  Layout::Begin (
+    szTitle, &open, [&](void) {
+      SpecialK_Menu (menu_e::InWindow);
+    }
   );
 
   SK::ControlPanel::imgui_window.id =
-    ImGui::GetCurrentWindow ()->ID;
-
-  style = orig;
+    ImGui::GetCurrentWindow ()->RootWindow->ID;
 
   if (open)
   {
-    if (! config.imgui.use_mac_style_menu)
-    {
-      if (ImGui::BeginMenuBar())
-      {      SpecialK_Menu   ();
-            ImGui::EndMenuBar();
-      }
-    }
+    Layout::DrawStatus ();
 
     char szAPIName [32] = { };
 
@@ -5159,6 +5142,7 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
     if (ImGui::BeginPopup      ("RenderSubMenu"))
     {
       DisplayMenu     ();
+      InterfaceMenu   ();
       ImGui::EndPopup ();
     }
 
@@ -5741,9 +5725,14 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
     if (override)
       SK_ImGui_AdjustCursor ();
 
+    PowerMode ();
 
     ImGui::Columns   ( 1 );
-    ImGui::Separator (   );
+
+    Search::SetPage ({ Page::Interface });
+
+    if (Search::IsPageShown (Page::Interface))
+      InterfaceMenu ();
 
     static bool
            has_own_scale = (hModTBFix != nullptr);
@@ -5773,6 +5762,8 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
       ImGui::TreePop         ();
     }
 
+
+    Search::SetPage ({ Page::Game });
 
     SK_PlugIn_ControlPanelWidget ();
 
@@ -5809,14 +5800,23 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   {
     ImGui::PushItemWidth (ImGui::GetWindowWidth () * 0.666f);
 
+    Search::SetPage     ({ Page::Overview, Page::Framerate });
+    Search::KeepRunning ();
+
     if ( ImGui::CollapsingHeader ("Framerate Limiter", ImGuiTreeNodeFlags_CollapsingHeader |
                                                        ImGuiTreeNodeFlags_DefaultOpen ) )
     {
-      SK_ImGui_DrawGraph_FramePacing ();
+      if (Search::Unit unit ("Frame Pacing Graph", "frametime stutter percentile statistics render latency"); unit)
+        SK_ImGui_DrawGraph_FramePacing ();
 
       if (! has_own_limiter_ex)
       {
-        static bool advanced = false;
+        static bool advanced_open = false;
+
+        // Some of these settings come before the tree node that shows them
+        const bool advanced =
+          advanced_open || Search::IsActive ();
+
                bool changed  = false;
 
         // Don't apply this number if it's < 10; that does very undesirable things
@@ -7080,10 +7080,10 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
         ImGui::EndGroup ();
         ImGui::SameLine ();
 
-        advanced =
+        advanced_open =
           ImGui::TreeNode ("Advanced ###Advanced_FPS");
 
-        if (advanced)
+        if (advanced_open)
         {
           ImGui::TreePop    ();
           ImGui::Separator  ();
@@ -7119,7 +7119,7 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
               {
                 if (config.nvidia.reflex.enable)
                   mode = 3;
-                else // Turn Reflex Limiter off if user disabled Reflex
+                else if (! Search::IsActive ()) // Turn Reflex Limiter off if user disabled Reflex
                   config.nvidia.reflex.use_limiter = false;
               }
             }
@@ -7601,8 +7601,6 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
     ImGui::PopItemWidth ();
   }
 
-  using namespace SK::ControlPanel;
-
   render_api = rb.api;
 
   // These stubs only draw if the operating environment
@@ -7610,19 +7608,33 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   //
   // * Don't bother conditionally calling these.
   //
+  Search::SetPage ({ Page::Graphics });
+
            D3D9::Draw ();
           D3D11::Draw ();
          OpenGL::Draw ();
 
-  Compatibility::Draw ();
+  Search::SetPage ({ Page::Display });
+
+  if (Search::IsPageShown (Page::Display))
+  {
+    DisplayMenu   ();
+    SpecialK_Menu (menu_e::HDRPage);
+  }
+
+         Window::Draw ();
+
+  Search::SetPage ({ Page::Input });
 
           Input::Draw ();
-         Window::Draw ();
+
+  Search::SetPage ({ Page::Sound });
+
           Sound::Draw ();
 
-            OSD::Draw ();
+  Search::SetPage ({ Page::OSD });
 
-  Notifications::Draw ();
+            OSD::Draw ();
 
   const bool open_widgets =
     ImGui::CollapsingHeader ("Widgets");
@@ -7787,6 +7799,8 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   }
 
 
+  Search::SetPage ({ Page::Screenshots });
+
   if (ImGui::CollapsingHeader ("Screenshots"))
   {
     ImGui::TreePush ("###ScreenshotSubMenu");
@@ -7923,10 +7937,24 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
     ImGui::TreePop    ();
   }
 
+  Search::SetPage ({ Page::Notifications });
+
+  Notifications::Draw ();
+
+  Search::SetPage ({ Page::PlugIns });
+
   SK::ControlPanel::PlugIns::Draw  ();
   SK::ControlPanel::Platform::Draw ();
 
+  Search::SetPage ({ Page::Compatibility });
+
+  Compatibility::Draw ();
+
+  Search::SetPage ({ Page::Overview });
+
   SK_ImGui::BatteryMeter ();
+
+  Layout::End ();
 
   if (recenter)
   {
@@ -7942,11 +7970,13 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   SK_ImGui_LastWindowCenter.y = ( pos.y + size.y / 2.0f );
   }
 
-  SK::ControlPanel::imgui_window.hovered =
-    ImGui::IsWindowHovered ();
+  else
+    Layout::End ();
 
-  ImGui::End           ();
-  ImGui::PopStyleColor ();
+  SK::ControlPanel::imgui_window.hovered =
+    ImGui::IsWindowHovered (ImGuiHoveredFlags_ChildWindows);
+
+  ImGui::End ();
 
   static bool     was_open = false;
   if ((! open) && was_open)

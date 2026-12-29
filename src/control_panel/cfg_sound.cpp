@@ -24,6 +24,7 @@
 #include <SpecialK/stdafx.h>
 
 
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/control_panel/sound.h>
 #include <imgui/font_awesome.h>
 
@@ -1164,7 +1165,11 @@ SK::ControlPanel::Sound::Draw (void)
   if (ImGui::CollapsingHeader (SK_WASAPI_IsProcessUsingSpatialAudio () ? "Spatial Audio Management"
                                                                        :         "Audio Management"))
   {
-    SK_ImGui_VolumeManager ();
+    // Starts to monitor all audio sessions, so not only to find out what is in it
+    if ( Search::Unit unit ( "Volume Mixer", "mute unmute the game keybinds increase decrease volume 10% session master volume channel "
+                                             "switch audio device system wide volume db minimize latency media play pause next previous" );
+                      unit )
+      SK_ImGui_VolumeManager ();
 
     return true;
   }

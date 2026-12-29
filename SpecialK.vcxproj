@@ -1705,11 +1705,13 @@ if exist "$(TargetDir)$(TargetName).exp" ( del "$(TargetDir)$(TargetName).exp" )
     <ClInclude Include="include\SpecialK\control_panel\epic.h" />
     <ClInclude Include="include\SpecialK\control_panel\galaxy.h" />
     <ClInclude Include="include\SpecialK\control_panel\input.h" />
+    <ClInclude Include="include\SpecialK\control_panel\layout.h" />
     <ClInclude Include="include\SpecialK\control_panel\notifications.h" />
     <ClInclude Include="include\SpecialK\control_panel\opengl.h" />
     <ClInclude Include="include\SpecialK\control_panel\osd.h" />
     <ClInclude Include="include\SpecialK\control_panel\platform.h" />
     <ClInclude Include="include\SpecialK\control_panel\plugins.h" />
+    <ClInclude Include="include\SpecialK\control_panel\search.h" />
     <ClInclude Include="include\SpecialK\control_panel\sound.h" />
     <ClInclude Include="include\SpecialK\control_panel\steam.h" />
     <ClInclude Include="include\SpecialK\control_panel\window.h" />
@@ -1934,6 +1936,8 @@ if exist "$(TargetDir)$(TargetName).exp" ( del "$(TargetDir)$(TargetName).exp" )
     <ClCompile Include="src\control_panel\cfg_steam.cpp" />
     <ClCompile Include="src\control_panel\cfg_window.cpp" />
     <ClCompile Include="src\control_panel\control_panel.cpp" />
+    <ClCompile Include="src\control_panel\layout.cpp" />
+    <ClCompile Include="src\control_panel\search.cpp" />
     <ClCompile Include="src\crc32.cpp" />
     <ClCompile Include="src\diagnostics\cpu.cpp" />
     <ClCompile Include="src\diagnostics\file.cpp" />
