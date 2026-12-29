@@ -24,6 +24,7 @@
 #include <SpecialK/stdafx.h>
 
 #include <SpecialK/control_panel/osd.h>
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/nvapi.h>
 
 using namespace SK::ControlPanel;
@@ -154,12 +155,14 @@ SK::ControlPanel::OSD::Draw (void)
                   config.fps.show + config.fps.frametime + config.fps.advanced;
 
         ImGui::SameLine ();
-        ImGui::Combo    ("Details", &idx, "Compact\0Simple FPS\0FPS + Frame Time (ms)\0Advanced Frame Pacing Analysis\0\0", 4);
 
-             if (idx == 3) { config.fps.show = config.fps.frametime = config.fps.advanced       = true;  config.fps.compact = false; }
-        else if (idx == 2) { config.fps.show = config.fps.frametime = true; config.fps.advanced = false; config.fps.compact = false; }
-        else if (idx == 1) { config.fps.show = true; config.fps.frametime = config.fps.advanced = false; config.fps.compact = false; }
-        else if (idx == 0) { config.fps.show = true; config.fps.frametime = config.fps.advanced = false; config.fps.compact =  true; }
+        if (ImGui::Combo ("Details", &idx, "Compact\0Simple FPS\0FPS + Frame Time (ms)\0Advanced Frame Pacing Analysis\0\0", 4))
+        {
+               if (idx == 3) { config.fps.show = config.fps.frametime = config.fps.advanced       = true;  config.fps.compact = false; }
+          else if (idx == 2) { config.fps.show = config.fps.frametime = true; config.fps.advanced = false; config.fps.compact = false; }
+          else if (idx == 1) { config.fps.show = true; config.fps.frametime = config.fps.advanced = false; config.fps.compact = false; }
+          else if (idx == 0) { config.fps.show = true; config.fps.frametime = config.fps.advanced = false; config.fps.compact =  true; }
+        }
       }
 
       ImGui::SameLine   ();

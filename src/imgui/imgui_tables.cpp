@@ -3928,6 +3928,8 @@ void ImGui::BeginColumns(const char* str_id, int columns_count, ImGuiOldColumnFl
 {
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
+    if (SK_ImGui_SkipColumns()) // XXX: Special K Addition
+        return;
 
     IM_ASSERT(columns_count >= 1);
     IM_ASSERT(window->DC.CurrentColumns == NULL);   // Nested columns are currently not supported
@@ -4001,12 +4003,15 @@ void ImGui::BeginColumns(const char* str_id, int columns_count, ImGuiOldColumnFl
     window->DC.CursorPos.x = IM_TRUNC(window->Pos.x + window->DC.Indent.x + window->DC.ColumnsOffset.x);
     window->WorkRect.Max.x = window->Pos.x + offset_1 - column_padding;
     window->WorkRect.Max.y = window->ContentRegionRect.Max.y;
+    SK_ImGui_LayoutMoved(); // XXX: Special K Addition
 }
 
 void ImGui::NextColumn()
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems || window->DC.CurrentColumns == NULL)
+        return;
+    if (SK_ImGui_SkipColumns()) // XXX: Special K Addition
         return;
 
     ImGuiContext& g = *GImGui;
@@ -4057,6 +4062,7 @@ void ImGui::NextColumn()
     float width = offset_1 - offset_0;
     PushItemWidth(width * 0.65f);
     window->WorkRect.Max.x = window->Pos.x + offset_1 - column_padding;
+    SK_ImGui_LayoutMoved(); // XXX: Special K Addition
 }
 
 void ImGui::EndColumns()
@@ -4064,6 +4070,8 @@ void ImGui::EndColumns()
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
     ImGuiOldColumns* columns = window->DC.CurrentColumns;
+    if (SK_ImGui_SkipColumns()) // XXX: Special K Addition
+        return;
     IM_ASSERT(columns != NULL);
 
     PopItemWidth();
@@ -4133,12 +4141,15 @@ void ImGui::EndColumns()
     window->DC.ColumnsOffset.x = 0.0f;
     window->DC.CursorPos.x = IM_TRUNC(window->Pos.x + window->DC.Indent.x + window->DC.ColumnsOffset.x);
     NavUpdateCurrentWindowIsScrollPushableX();
+    SK_ImGui_LayoutMoved(); // XXX: Special K Addition
 }
 
 void ImGui::Columns(int columns_count, const char* id, bool border)
 {
     ImGuiWindow* window = GetCurrentWindow();
     IM_ASSERT(columns_count >= 1);
+    if (SK_ImGui_SkipColumns(&border)) // XXX: Special K Addition
+        return;
 
     ImGuiOldColumnFlags flags = (border ? 0 : ImGuiOldColumnFlags_NoBorder);
     //flags |= ImGuiOldColumnFlags_NoPreserveWidths; // NB: Legacy behavior

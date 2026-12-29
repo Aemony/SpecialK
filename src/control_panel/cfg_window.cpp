@@ -23,6 +23,7 @@
 
 #include <SpecialK/stdafx.h>
 
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/control_panel/window.h>
 #include <imgui/font_awesome.h>
 
@@ -49,7 +50,7 @@ SK::ControlPanel::Window::Draw (void)
 
       // This is a nonsensical combination;
       //   borderless should always be set if fullscreen is...
-      if (fullscreen && (! borderless))
+      if (fullscreen && (! borderless) && (! Search::IsActive ()))
         SK_GetCommandProcessor ()->ProcessCommandLine ("Window.Borderless true");
 
       if ( ImGui::Checkbox ( "Borderless  ", &borderless ) )

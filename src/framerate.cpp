@@ -24,6 +24,7 @@
 #include <SpecialK/stdafx.h>
 
 #include <SpecialK/framerate.h>
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/commands/limit_reset.inl>
 
 #include <SpecialK/render/dxgi/dxgi_swapchain.h>
@@ -5283,15 +5284,18 @@ SK_Framerate_EnergyControlPanel (void)
         ImGui::EndTooltip   ();
       }
 
-      // Run the CPU statistics
-      SK_ImGui_Widgets->cpu_monitor->setActive (true);
-      SK_RunOnce (SK_ImGui_Widgets->cpu_monitor->draw ());
+      // Run the CPU statistics, but not only because this is open for a search
+      if (! SK::ControlPanel::Search::IsActive ())
+      {
+        SK_ImGui_Widgets->cpu_monitor->setActive (true);
+        SK_RunOnce (SK_ImGui_Widgets->cpu_monitor->draw ());
 
-      extern void SK_ImGui_DrawCPUTemperature (void);
-      extern void SK_ImGui_DrawCPUPower       (void);
+        extern void SK_ImGui_DrawCPUTemperature (void);
+        extern void SK_ImGui_DrawCPUPower       (void);
 
-      SK_ImGui_DrawCPUTemperature ();
-      SK_ImGui_DrawCPUPower       ();
+        SK_ImGui_DrawCPUTemperature ();
+        SK_ImGui_DrawCPUPower       ();
+      }
     }
 
     ImGui::TreePop    ();

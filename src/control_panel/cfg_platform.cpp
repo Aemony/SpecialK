@@ -25,6 +25,7 @@
 
 
 #include <SpecialK/control_panel/platform.h>
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/control_panel/steam.h>
 #include <SpecialK/control_panel/epic.h>
 #include <SpecialK/control_panel/galaxy.h>
@@ -39,6 +40,8 @@ using namespace SK::ControlPanel;
 bool
 SK::ControlPanel::Platform::Draw (void)
 {
+  Search::SetPage ({ Page::Platform });
+
   const ImGuiIO& io =
     ImGui::GetIO ();
 
@@ -434,6 +437,8 @@ SK::ControlPanel::Platform::Draw (void)
           }
 
           void SK_ImGui_DrawAchievementList (void);
+
+          if (Search::Unit unit ("Achievement List", "track ignore show hidden achievement tracker search url"); unit)
                SK_ImGui_DrawAchievementList ();
 
           ImGui::TreePop       ( );

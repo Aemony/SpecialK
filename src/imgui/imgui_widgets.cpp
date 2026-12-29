@@ -150,6 +150,8 @@ void ImGui::TextEx(const char* text, const char* text_end, ImGuiTextFlags flags)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipText(text, text_end)) // XXX: Special K Addition
+        return;
     ImGuiContext& g = *GImGui;
 
     // Accept null ranges
@@ -341,6 +343,8 @@ void ImGui::LabelTextV(const char* label, const char* fmt, va_list args)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipText(label)) // XXX: Special K Addition
+        return;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -384,6 +388,8 @@ void ImGui::BulletTextV(const char* fmt, va_list args)
 
     const char* text_begin, *text_end;
     ImFormatStringToTempBufferV(&text_begin, &text_end, fmt, args);
+    if (SK_ImGui_SkipText(text_begin, text_end)) // XXX: Special K Addition
+        return;
     const ImVec2 label_size = CalcTextSize(text_begin, text_end, false);
     const ImVec2 total_size = ImVec2(g.FontSize + (label_size.x > 0.0f ? (label_size.x + style.FramePadding.x * 2) : 0.0f), label_size.y);  // Empty text doesn't add padding
     ImVec2 pos = window->DC.CursorPos;
@@ -684,6 +690,8 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    if (SK_ImGui_SkipItem(label)) // XXX: Special K Addition
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -744,6 +752,8 @@ bool ImGui::InvisibleButton(const char* str_id, const ImVec2& size_arg, ImGuiBut
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    if (SK_ImGui_SkipItem(str_id)) // XXX: Special K Addition
+        return false;
 
     // Cannot use zero-size for InvisibleButton(). Unlike Button() there is not way to fallback using the label size.
     IM_ASSERT(size_arg.x != 0.0f && size_arg.y != 0.0f);
@@ -767,6 +777,8 @@ bool ImGui::ArrowButtonEx(const char* str_id, ImGuiDir dir, ImVec2 size, ImGuiBu
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(str_id)) // XXX: Special K Addition
         return false;
 
     const ImGuiID id = window->GetID(str_id);
@@ -1012,6 +1024,8 @@ void ImGui::Image(ImTextureID user_texture_id, const ImVec2& size, const ImVec2&
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
+        return;
 
     ImRect bb(window->DC.CursorPos, window->DC.CursorPos + size);
     if (border_col.w > 0.0f)
@@ -1038,6 +1052,8 @@ bool ImGui::ImageButtonEx(ImGuiID id, ImTextureID texture_id, const ImVec2& size
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
         return false;
 
     const ImVec2 padding = g.Style.FramePadding;
@@ -1100,6 +1116,8 @@ bool ImGui::Checkbox(const char* label, bool* v)
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(label, v)) // XXX: Special K Addition
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -1205,6 +1223,8 @@ bool ImGui::RadioButton(const char* label, bool active)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    if (SK_ImGui_SkipItem(label)) // XXX: Special K Addition
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -1257,6 +1277,7 @@ bool ImGui::RadioButton(const char* label, bool active)
 // FIXME: This would work nicely if it was a public template, e.g. 'template<T> RadioButton(const char* label, T* v, T v_button)', but I'm not sure how we would expose it..
 bool ImGui::RadioButton(const char* label, int* v, int v_button)
 {
+    SK_ImGui_SetItemValue(v); // XXX: Special K Addition
     const bool pressed = RadioButton(label, *v == v_button);
     if (pressed)
         *v = v_button;
@@ -1268,6 +1289,8 @@ void ImGui::ProgressBar(float fraction, const ImVec2& size_arg, const char* over
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return;
+    if (SK_ImGui_SkipText(overlay ? overlay : "")) // XXX: Special K Addition
         return;
 
     ImGuiContext& g = *GImGui;
@@ -1305,6 +1328,8 @@ void ImGui::Bullet()
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
+        return;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -1341,6 +1366,8 @@ void ImGui::Spacing()
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
+        return;
     ItemSize(ImVec2(0, 0));
 }
 
@@ -1348,6 +1375,8 @@ void ImGui::Dummy(const ImVec2& size)
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
         return;
 
     const ImRect bb(window->DC.CursorPos, window->DC.CursorPos + size);
@@ -1359,6 +1388,8 @@ void ImGui::NewLine()
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
         return;
 
     ImGuiContext& g = *GImGui;
@@ -1377,6 +1408,8 @@ void ImGui::AlignTextToFramePadding()
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return;
+    if (SK_ImGui_SkipAlignment()) // XXX: Special K Addition
+        return;
 
     ImGuiContext& g = *GImGui;
     window->DC.CurrLineSize.y = ImMax(window->DC.CurrLineSize.y, g.FontSize + g.Style.FramePadding.y * 2);
@@ -1390,6 +1423,8 @@ void ImGui::SeparatorEx(ImGuiSeparatorFlags flags, float thickness)
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return;
+    if (SK_ImGui_SkipLayout()) // XXX: Special K Addition
         return;
 
     ImGuiContext& g = *GImGui;
@@ -1525,6 +1560,8 @@ void ImGui::SeparatorText(const char* label)
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return;
+    if (SK_ImGui_SkipHeading(label)) // XXX: Special K Addition
         return;
 
     // The SeparatorText() vs SeparatorTextEx() distinction is designed to be considerate that we may want:
@@ -1680,6 +1717,8 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
     ImGuiNextWindowDataFlags backup_next_window_data_flags = g.NextWindowData.Flags;
     g.NextWindowData.ClearFlags(); // We behave like Begin() and need to consume those values
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(label, NULL, preview_value)) // XXX: Special K Addition
         return false;
 
     const ImGuiStyle& style = g.Style;
@@ -1896,6 +1935,12 @@ static const char* Items_SingleStringGetter(void* data, int idx)
 bool ImGui::Combo(const char* label, int* current_item, const char* (*getter)(void* user_data, int idx), void* user_data, int items_count, int popup_max_height_in_items)
 {
     ImGuiContext& g = *GImGui;
+
+    // XXX: Special K Addition
+    SK_ImGui_SetItemValue(current_item);
+    if (SK_ImGui_IsIndexing())
+        for (int i = 0; i < items_count; i++)
+            SK_ImGui_AddItemDetails(getter(user_data, i));
 
     // Call the getter to obtain the preview string which is a parameter to BeginCombo()
     const char* preview_value = NULL;
@@ -2412,6 +2457,8 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    if (SK_ImGui_SkipItem(label, p_data, format)) // XXX: Special K Addition
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -2500,6 +2547,9 @@ bool ImGui::DragScalarN(const char* label, ImGuiDataType data_type, void* p_data
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label, p_data, format); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     bool value_changed = false;
@@ -2556,6 +2606,9 @@ bool ImGui::DragFloatRange2(const char* label, float* v_current_min, float* v_cu
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label, v_current_min, format); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     PushID(label);
@@ -2609,6 +2662,9 @@ bool ImGui::DragIntRange2(const char* label, int* v_current_min, int* v_current_
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    SK_ImGui_ItemScope sk_scope(label, v_current_min, format); // XXX: Special K Addition
+    if (sk_scope.Skipped)
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -3004,6 +3060,8 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    if (SK_ImGui_SkipItem(label, p_data, format)) // XXX: Special K Addition
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -3087,6 +3145,9 @@ bool ImGui::SliderScalarN(const char* label, ImGuiDataType data_type, void* v, i
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    SK_ImGui_ItemScope sk_scope(label, v, format); // XXX: Special K Addition
+    if (sk_scope.Skipped)
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -3172,6 +3233,8 @@ bool ImGui::VSliderScalar(const char* label, const ImVec2& size, ImGuiDataType d
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(label, p_data, format)) // XXX: Special K Addition
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -3465,6 +3528,9 @@ bool ImGui::InputScalar(const char* label, ImGuiDataType data_type, void* p_data
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label, p_data); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     ImGuiStyle& style = g.Style;
@@ -3539,6 +3605,9 @@ bool ImGui::InputScalarN(const char* label, ImGuiDataType data_type, void* p_dat
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    SK_ImGui_ItemScope sk_scope(label, p_data); // XXX: Special K Addition
+    if (sk_scope.Skipped)
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -4097,6 +4166,9 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    SK_ImGui_ItemScope sk_scope(label, buf, hint); // XXX: Special K Addition
+    if (sk_scope.Skipped)
         return false;
 
     IM_ASSERT(buf != NULL && buf_size >= 0);
@@ -5139,6 +5211,9 @@ bool ImGui::ColorEdit4(const char* label, float col[4], ImGuiColorEditFlags flag
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label, col); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -5407,6 +5482,9 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    SK_ImGui_ItemScope sk_scope(label, col); // XXX: Special K Addition
+    if (sk_scope.Skipped)
         return false;
 
     ImDrawList* draw_list = window->DrawList;
@@ -5778,6 +5856,8 @@ bool ImGui::ColorButton(const char* desc_id, const ImVec4& col, ImGuiColorEditFl
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(desc_id)) // XXX: Special K Addition
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -6161,6 +6241,15 @@ bool ImGui::TreeNodeBehavior(ImGuiID id, ImGuiTreeNodeFlags flags, const char* l
     if (window->SkipItems)
         return false;
 
+    // XXX: Special K Addition
+    bool sk_is_open = false;
+    if (SK_ImGui_SkipHeader(id, &flags, label, label_end, &sk_is_open))
+    {
+        if (sk_is_open && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen))
+            TreePushOverrideID(id);
+        return sk_is_open;
+    }
+
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
     const bool display_frame = (flags & ImGuiTreeNodeFlags_Framed) != 0;
@@ -6221,6 +6310,7 @@ bool ImGui::TreeNodeBehavior(ImGuiID id, ImGuiTreeNodeFlags flags, const char* l
     const bool is_leaf = (flags & ImGuiTreeNodeFlags_Leaf) != 0;
     if (!item_add)
     {
+        is_open = SK_ImGui_EnterHeader(is_open); // XXX: Special K Addition
         if (is_open && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen))
             TreePushOverrideID(id);
         IMGUI_TEST_ENGINE_ITEM_INFO(g.LastItemData.ID, label, g.LastItemData.StatusFlags | (is_leaf ? 0 : ImGuiItemStatusFlags_Openable) | (is_open ? ImGuiItemStatusFlags_Opened : 0));
@@ -6347,6 +6437,7 @@ bool ImGui::TreeNodeBehavior(ImGuiID id, ImGuiTreeNodeFlags flags, const char* l
         RenderText(text_pos, label, label_end, false);
     }
 
+    is_open = SK_ImGui_EnterHeader(is_open); // XXX: Special K Addition
     if (is_open && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen))
         TreePushOverrideID(id);
     IMGUI_TEST_ENGINE_ITEM_INFO(id, label, g.LastItemData.StatusFlags | (is_leaf ? 0 : ImGuiItemStatusFlags_Openable) | (is_open ? ImGuiItemStatusFlags_Opened : 0));
@@ -6482,6 +6573,8 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+        return false;
+    if (SK_ImGui_SkipItem(label)) // XXX: Special K Addition
         return false;
 
     ImGuiContext& g = *GImGui;
@@ -7095,7 +7188,7 @@ ImGui::PlotEx ( ImGuiPlotType plot_type,   const char*  label,
   const ImGuiStyle&   style = g.Style;
   const ImGuiID       id    = window->GetID (label);
 
-  if (window->SkipItems)
+  if (window->SkipItems || SK_ImGui_SkipItem (label))
   {
     return -1;
   }
@@ -7577,6 +7670,9 @@ bool ImGui::BeginMenuEx(const char* label, const char* icon, bool enabled)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -7797,6 +7893,9 @@ bool ImGui::MenuItemEx(const char* label, const char* icon, const char* shortcut
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
+    SK_ImGui_ItemScope sk_scope(label, NULL, shortcut); // XXX: Special K Addition
+    if (sk_scope.Skipped)
+        return false;
 
     ImGuiContext& g = *GImGui;
     ImGuiStyle& style = g.Style;
@@ -7875,6 +7974,7 @@ bool ImGui::MenuItem(const char* label, const char* shortcut, bool selected, boo
 
 bool ImGui::MenuItem(const char* label, const char* shortcut, bool* p_selected, bool enabled)
 {
+    SK_ImGui_SetItemValue(p_selected); // XXX: Special K Addition
     if (MenuItemEx(label, NULL, shortcut, p_selected ? *p_selected : false, enabled))
     {
         if (p_selected)
