@@ -1484,6 +1484,20 @@ XInputSetState1_4_Detour (
 }
 
 
+//
+// XInput1_4.dll forwards its calls to XInputUap.dll in UWP games.
+//
+//  * The game's call has already gone through an XInput1_4 detour, sending it
+//      back to XInput1_4 would cause infinite recursion.
+//
+static bool
+SK_XInput_IsForwardedToUap (HMODULE hModCaller) noexcept
+{
+  return
+    hModCaller != nullptr &&
+    hModCaller == SK_GetModuleHandle (L"XInput1_4.dll");
+}
+
 void
 WINAPI
 XInputEnableUap_Detour (
@@ -1491,8 +1505,14 @@ XInputEnableUap_Detour (
 {
   SK_LOG_FIRST_CALL
 
+  const HMODULE hModCaller =
+    SK_GetCallingDLL ();
+
+  if (SK_XInput_IsForwardedToUap (hModCaller) && xinput_ctx.XInputUap.XInputEnable_Original != nullptr)
+    return xinput_ctx.XInputUap.XInputEnable_Original (enable);
+
   SK_XInput_EstablishPrimaryHook (
-    SK_GetCallingDLL (),
+    hModCaller,
       &xinput_ctx.XInputUap
   );
 
@@ -1508,8 +1528,14 @@ XInputGetStateUap_Detour (
 {
   SK_LOG_FIRST_CALL
 
+  const HMODULE hModCaller =
+    SK_GetCallingDLL ();
+
+  if (SK_XInput_IsForwardedToUap (hModCaller) && xinput_ctx.XInputUap.XInputGetState_Original != nullptr)
+    return xinput_ctx.XInputUap.XInputGetState_Original (dwUserIndex, pState);
+
   SK_XInput_EstablishPrimaryHook (
-    SK_GetCallingDLL (),
+    hModCaller,
       &xinput_ctx.XInputUap
   );
 
@@ -1525,8 +1551,14 @@ XInputGetCapabilitiesUap_Detour (
 {
   SK_LOG_FIRST_CALL
 
+  const HMODULE hModCaller =
+    SK_GetCallingDLL ();
+
+  if (SK_XInput_IsForwardedToUap (hModCaller) && xinput_ctx.XInputUap.XInputGetCapabilities_Original != nullptr)
+    return xinput_ctx.XInputUap.XInputGetCapabilities_Original (dwUserIndex, dwFlags, pCapabilities);
+
   SK_XInput_EstablishPrimaryHook (
-    SK_GetCallingDLL (),
+    hModCaller,
       &xinput_ctx.XInputUap
   );
 
@@ -1542,8 +1574,14 @@ XInputGetBatteryInformationUap_Detour (
 {
   SK_LOG_FIRST_CALL
 
+  const HMODULE hModCaller =
+    SK_GetCallingDLL ();
+
+  if (SK_XInput_IsForwardedToUap (hModCaller) && xinput_ctx.XInputUap.XInputGetBatteryInformation_Original != nullptr)
+    return xinput_ctx.XInputUap.XInputGetBatteryInformation_Original (dwUserIndex, devType, pBatteryInformation);
+
   SK_XInput_EstablishPrimaryHook (
-    SK_GetCallingDLL (),
+    hModCaller,
       &xinput_ctx.XInputUap
   );
 
@@ -1558,8 +1596,14 @@ XInputSetStateUap_Detour (
 {
   SK_LOG_FIRST_CALL
 
+  const HMODULE hModCaller =
+    SK_GetCallingDLL ();
+
+  if (SK_XInput_IsForwardedToUap (hModCaller) && xinput_ctx.XInputUap.XInputSetState_Original != nullptr)
+    return xinput_ctx.XInputUap.XInputSetState_Original (dwUserIndex, pVibration);
+
   SK_XInput_EstablishPrimaryHook (
-    SK_GetCallingDLL (),
+    hModCaller,
       &xinput_ctx.XInputUap
   );
 
