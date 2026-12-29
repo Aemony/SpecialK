@@ -1,8 +1,8 @@
 ﻿#pragma once
 
 #define SK_YEAR  26
-#define SK_MONTH 11
-#define SK_DATE  4
+#define SK_MONTH 12
+#define SK_DATE  29
 #define SK_REV_N 1
 #define SK_REV   1
 

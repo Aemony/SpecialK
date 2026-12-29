@@ -48,104 +48,100 @@ std::string
 SK_WideCharToUTF8 (const std::wstring& in)
 {
   if (in.empty ())
-    return "";
+    return {};
 
-  constexpr UINT wcFlags =
-    WC_COMPOSITECHECK | WC_NO_BEST_FIT_CHARS;
+  const int cchIn =
+    sk::narrow_cast <int> (in.size ());
 
-  size_t len =
-    WideCharToMultiByte ( CP_UTF8, wcFlags, in.c_str (), -1,
-                           nullptr, 0, nullptr, FALSE );
+  const int len =
+    WideCharToMultiByte (CP_UTF8, 0, in.data (), cchIn, // UTF-8 allows no flags but WC_ERR_INVALID_CHARS
+                         nullptr, 0, nullptr, nullptr);
 
-  std::string out (
-    len * 2 + 2,
-      '\0'
-  );
+  if (len <= 0)
+    return {};
 
-  WideCharToMultiByte   ( CP_UTF8, wcFlags, in.c_str (),
-                                                     -1,
-                                           out.data  (),
-                          sk::narrow_cast <DWORD> (len),
-                            nullptr,                   FALSE );
+  std::string out (len, '\0');   // the only allocation (none for short strings)
 
-  return out;
+  WideCharToMultiByte (CP_UTF8, 0, in.data (), cchIn,
+                       out.data (), len, nullptr, nullptr);
+
+  return out;                    // NRVO, no copy
 }
 
 std::wstring
 SK_UTF8ToWideChar (const std::string& in)
 {
   if (in.empty ())
-    return L"";
+    return {};
 
-  constexpr UINT mbFlags = 0x0;
+  const int cchIn =
+    sk::narrow_cast <int> (in.size ());
 
-  size_t len =
-    MultiByteToWideChar ( CP_UTF8, mbFlags, in.c_str (), -1,
-                           nullptr, 0 );
+  const int len =
+    MultiByteToWideChar (CP_UTF8, 0, in.data (), cchIn,
+                         nullptr, 0);
 
-  std::wstring out (
-    len * 2 + 2,
-      L'\0'
-  );
+  if (len <= 0)
+    return {};
 
-  MultiByteToWideChar   ( CP_UTF8, mbFlags, in.c_str (),
-                                                     -1,
-                                            out.data (),
-                             sk::narrow_cast <DWORD> (len) );
+  std::wstring out (len, L'\0');   // the only allocation (none for short strings)
 
-  return out;
+  MultiByteToWideChar (CP_UTF8, 0, in.data (), cchIn,
+                       out.data (), len);
+
+  return out;                     // NRVO, no copy
 }
 
 std::wstring
 SK_ANSIToWideChar (const std::string& in)
 {
   if (in.empty ())
-    return L"";
+    return {};
 
-  constexpr UINT mbFlags = 0x0;
+  const int cchIn =
+    sk::narrow_cast <int> (in.size ());
 
-  size_t len =
-    MultiByteToWideChar ( CP_ACP, mbFlags, in.c_str (), -1,
-                           nullptr, 0 );
+  const int len =
+    MultiByteToWideChar (CP_ACP, 0, in.data (), cchIn,
+                         nullptr, 0);
 
-  std::wstring out (
-    len * 2 + 2,
-      L'\0'
-  );
+  if (len <= 0)
+    return {};
 
-  MultiByteToWideChar   ( CP_ACP, mbFlags, in.c_str (),
-                                                    -1,
-                                           out.data (),
-                            sk::narrow_cast <DWORD> (len) );
+  std::wstring out (len, L'\0');   // the only allocation (none for short strings)
 
-  return out;
+  MultiByteToWideChar (CP_ACP, 0, in.data (), cchIn,
+                       out.data (), len);
+
+  return out;                     // NRVO, no copy
 }
 
 std::string
 SK_WideCharToANSI (const std::wstring& in)
 {
   if (in.empty ())
-    return "";
+    return {};
 
-  constexpr UINT wcFlags =
+  // Characters missing from the code page become '?' rather than look-alikes
+  constexpr DWORD wcFlags =
     WC_COMPOSITECHECK | WC_NO_BEST_FIT_CHARS;
 
-  size_t len =
-    WideCharToMultiByte ( CP_ACP, wcFlags, in.c_str (), -1,
-                           nullptr, 0, nullptr, FALSE );
+  const int cchIn =
+    sk::narrow_cast <int> (in.size ());
 
-  std::string out (
-    len * 2 + 2,
-      '\0'
-  );
+  const int len =
+    WideCharToMultiByte (CP_ACP, wcFlags, in.data (), cchIn,
+                         nullptr, 0, nullptr, nullptr);
 
-  WideCharToMultiByte   ( CP_ACP, wcFlags, in.c_str (),
-                                                    -1,
-                                          out.data  (),
-                         sk::narrow_cast <DWORD> (len),
-                           nullptr,                   FALSE );
+  if (len <= 0)
+    return {};
 
-  return out;
+  std::string out (len, '\0');   // the only allocation (none for short strings)
+
+  WideCharToMultiByte (CP_ACP, wcFlags, in.data (), cchIn,
+                       out.data (), len, nullptr, nullptr);
+
+  return out;                    // NRVO, no copy
 }
 
 bool
@@ -1331,6 +1327,12 @@ SK_SelfDestruct (void) noexcept
 {
   // Always cleanup PresentMon garbage before self-destructing, since
   //   it has resources outside the game process that need cleaning.
+  //
+  //  * PresentMon's thread sleeps until teardown is signaled, so signal it
+  //      first or SK_ETW_EndTracing (...) will always wait until timeout.
+  if (        __SK_DLL_TeardownEvent != nullptr)
+    SetEvent (__SK_DLL_TeardownEvent);
+
   SK_ETW_EndTracing ();
 
   // Initiate once on the calling thread
@@ -3234,7 +3236,7 @@ SK_IsServiceHost (void)
   static const bool     bSvchost   =
     nullptr != StrStrIW (wszHostApp, L"svchost"             ) ||
     nullptr != StrStrIW (wszHostApp, L"dllhost"             ) ||
-  //nullptr != StrStrIW (wszHostApp, L"sihost"              ) ||
+    nullptr != StrStrIW (wszHostApp, L"sihost"              ) ||
   //nullptr != StrStrIW (wszHostApp, L"pwahelper"           ) ||
     nullptr != StrStrIW (wszHostApp, L"PerfWatson"          ) ||
     nullptr != StrStrIW (wszHostApp, L"DataExchangeHost"    ) ||
@@ -3831,6 +3833,11 @@ SK_RestartGame (const wchar_t* wszDLL, const wchar_t* wszFailMsg)
   // This would make debugging very difficult otherwise :)
   if (SK_IsDebuggerPresent ())
     __debugbreak ();
+
+  if (WaitForSingleObject (config.utility.hSignalAsyncSave, 0) == WAIT_OBJECT_0)
+  {
+    SK_SaveConfig ();
+  }
 
   wchar_t wszShortPath [MAX_PATH + 2] = { };
   wchar_t wszFullname  [MAX_PATH + 2] = { };

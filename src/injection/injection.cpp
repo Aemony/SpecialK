@@ -118,6 +118,14 @@ extern "C"
 
   DWORD dwPidShell     = 0x0;
   HWND  hWndTaskSwitch = 0;
+
+  // Every process the DLL is loaded into, including blacklisted launchers.
+  //
+  //   Allows a game to identify its launcher after the launcher has exited.
+  volatile LONG  num_seen_procs                              =  0;
+  volatile DWORD seen_proc_ids     [MAX_SEEN_PROCS]            = { };
+  ULONGLONG      seen_proc_created [MAX_SEEN_PROCS]            = { };
+  wchar_t        seen_proc_paths   [MAX_SEEN_PROCS * MAX_PATH] = { };
 };
 #pragma data_seg ()
 #pragma comment  (linker, "/SECTION:.SK_Hooks,RWS")
@@ -453,6 +461,86 @@ SK_Inject_ValidateProcesses (void)
       }
     }
   }
+}
+
+// Called from DllMain in _every_ process; only use kernel32 here
+void
+SK_Inject_RecordSeenProcess (void)
+{
+  const DWORD dwPid =
+    GetCurrentProcessId ();
+
+  FILETIME ftCreate = { }, ftExit = { },
+           ftKernel = { }, ftUser = { };
+
+  if (! GetProcessTimes (GetCurrentProcess (), &ftCreate, &ftExit, &ftKernel, &ftUser))
+    return;
+
+  const ULONGLONG ullCreated =
+    ULARGE_INTEGER { ftCreate.dwLowDateTime, ftCreate.dwHighDateTime }.QuadPart;
+
+  // The DLL may be loaded into the same process multiple times
+  for (int i = 0; i < MAX_SEEN_PROCS; ++i)
+  {
+    if (ReadULongAcquire (&seen_proc_ids [i]) == dwPid && seen_proc_created [i] == ullCreated)
+      return;
+  }
+
+  wchar_t     wszPath [MAX_PATH] = { };
+  const DWORD dwLen =
+    GetModuleFileNameW (nullptr, wszPath, MAX_PATH);
+
+  // A truncated path is worse than no path
+  if (dwLen == 0 || dwLen >= MAX_PATH)
+    return;
+
+  // Overwrites the oldest record once full
+  const ULONG idx =
+    (static_cast <ULONG> (InterlockedIncrement (&num_seen_procs)) - 1) % MAX_SEEN_PROCS;
+
+  // PID is cleared first and written last, readers ignore incomplete records
+  InterlockedExchange ((volatile LONG *)&seen_proc_ids [idx], 0);
+
+  memcpy (&seen_proc_paths   [idx * MAX_PATH], wszPath, sizeof (wszPath));
+           seen_proc_created [idx] = ullCreated;
+
+  InterlockedExchange ((volatile LONG *)&seen_proc_ids [idx], static_cast <LONG> (dwPid));
+}
+
+std::wstring
+SK_Inject_GetSeenProcessPath (DWORD dwPid, ULONGLONG ullCreatedBefore)
+{
+  std::wstring path;
+  ULONGLONG    ullNewest = 0;
+
+  if (dwPid == 0)
+    return path;
+
+  // PIDs are recycled; the correct process is the newest eligible one
+  for (int i = 0; i < MAX_SEEN_PROCS; ++i)
+  {
+    if (ReadULongAcquire (&seen_proc_ids [i]) != dwPid)
+      continue;
+
+    const ULONGLONG ullCreated =
+      seen_proc_created [i];
+
+    wchar_t wszPath [MAX_PATH] = { };
+    memcpy (wszPath, &seen_proc_paths [i * MAX_PATH], sizeof (wszPath));
+            wszPath [MAX_PATH - 1] = L'\0';
+
+    // Record was replaced while reading it
+    if (ReadULongAcquire (&seen_proc_ids [i]) != dwPid)
+      continue;
+
+    if (ullCreated <= ullCreatedBefore && ullCreated > ullNewest)
+    {
+      ullNewest = ullCreated;
+      path      = wszPath;
+    }
+  }
+
+  return path;
 }
 
 HANDLE SK_Inject_PidSignature = INVALID_HANDLE_VALUE;
@@ -835,6 +923,46 @@ SK_Inject_GetFocusWindow (void)
   return nullptr;
 }
 
+// Window whose thread still has to install the WinEvent hook (see below)
+static volatile PVOID g_hWndPendingWinEventHook = nullptr;
+
+static void
+SK_Inject_InstallWinEventHook (void)
+{
+  g_WinEventHook =
+    SetWinEventHook ( EVENT_SYSTEM_FOREGROUND,
+                      EVENT_SYSTEM_FOREGROUND, nullptr,
+                        SK_Inject_WinEventHookProc, 0, 0,
+                          WINEVENT_OUTOFCONTEXT/*|
+                          WINEVENT_SKIPOWNTHREAD*/);
+}
+
+// Called from the game's window procedure, i.e. on the window's own thread
+void
+SK_Inject_InstallDeferredWinEventHook (void)
+{
+  const HWND hWndPending =
+    static_cast <HWND> (ReadPointerAcquire (&g_hWndPendingWinEventHook));
+
+  if (hWndPending == nullptr)
+    return;
+
+  if (GetWindowThreadProcessId (hWndPending, nullptr) != GetCurrentThreadId ())
+    return;
+
+  if (InterlockedCompareExchangePointer (&g_hWndPendingWinEventHook, nullptr, hWndPending) != hWndPending)
+    return;
+
+  if (g_WinEventHook == nullptr && SK_Inject_GetFocusWindow () == hWndPending)
+  {
+    SK_Inject_InstallWinEventHook ();
+
+    SK_LOGs1 ( L" WinEvent ",
+               L"Installed deferred foreground WinEvent hook on window thread (tid=%x)",
+                 GetCurrentThreadId () );
+  }
+}
+
 void
 SK_Inject_SetFocusWindow (HWND hWndFocus)
 {
@@ -846,12 +974,27 @@ SK_Inject_SetFocusWindow (HWND hWndFocus)
     if ( g_WinEventHook == nullptr &&
               hWndFocus != nullptr )
     {
-      g_WinEventHook =
-        SetWinEventHook ( EVENT_SYSTEM_FOREGROUND,
-                          EVENT_SYSTEM_FOREGROUND, nullptr,
-                            SK_Inject_WinEventHookProc, 0, 0,
-                              WINEVENT_OUTOFCONTEXT/*|
-                              WINEVENT_SKIPOWNTHREAD*/);
+      // An out-of-context WinEvent hook delivers its events to the installing thread by
+      //   sending it messages, so that thread has to pump messages. This is often called
+      //     on whatever thread creates the SwapChain; if that thread never pumps messages,
+      //       events from the first foreground change onward wait in its queue forever
+      //         (QS_SENDMESSAGE), the hook procedure never runs, and Windows stops
+      //           updating that thread's key state (GetKeyState (...) goes stale).
+      //
+      //  * Earth Defense Force 4.1 creates its SwapChain on its main thread, which never
+      //      pumps messages but polls GetKeyState (VK_LBUTTON) for its radial menu.
+      //
+      //   Install the hook on the window's own thread, deferring it to the window procedure
+      //     when this is called from any other thread.
+      if (GetWindowThreadProcessId (hWndFocus, nullptr) == GetCurrentThreadId ())
+      {
+        SK_Inject_InstallWinEventHook ();
+      }
+
+      else
+      {
+        InterlockedExchangePointer ((PVOID *)&g_hWndPendingWinEventHook, hWndFocus);
+      }
     }
 
     else
@@ -863,6 +1006,9 @@ SK_Inject_SetFocusWindow (HWND hWndFocus)
                             g_WinEventHook = nullptr;
       }
     }
+
+    if (hWndFocus == nullptr)
+      InterlockedExchangePointer ((PVOID *)&g_hWndPendingWinEventHook, nullptr);
 
     if (                                 hWndFocus == nullptr
          || ChangeWindowMessageFilterEx (hWndFocus, 0xfa57, MSGFLT_ALLOW, nullptr) )
@@ -917,6 +1063,37 @@ namespace SK_PresentMon {
   extern void DisableProviders (TRACEHANDLE sessionHandle);
 };
 
+// Only a process that is known to have exited counts as dead; failure to open
+//   one for any other reason (e.g. access denied) means it is still running.
+static bool
+SK_Etw_IsSessionOwnerAlive (DWORD dwPid)
+{
+  SK_AutoHandle hProcess (
+    OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwPid)
+  );
+
+  if (hProcess == nullptr)
+    return GetLastError () != ERROR_INVALID_PARAMETER;
+
+  DWORD dwExitCode = 0x0;
+
+  return
+    (! GetExitCodeProcess (hProcess, &dwExitCode)) ||
+                                      dwExitCode == STILL_ACTIVE;
+}
+
+// If the last owner exited without releasing the mutex, we still own it.
+static bool
+SK_Etw_LockSessions (HANDLE hMutex)
+{
+  const DWORD dwWaitState =
+    WaitForSingleObject (hMutex, INFINITE);
+
+  return
+    dwWaitState == WAIT_OBJECT_0 ||
+    dwWaitState == WAIT_ABANDONED;
+}
+
 std::string
 SK_Etw_RegisterSession (const char* szPrefix, bool bReuse)
 {
@@ -930,114 +1107,105 @@ SK_Etw_RegisterSession (const char* szPrefix, bool bReuse)
     if (pSharedMem)
     {
       SK_AutoHandle hMutex (
-        CreateMutexW ( nullptr, TRUE, LR"(Local\SK_EtwMutex0)" )
+        CreateMutexW ( nullptr, FALSE, LR"(Local\SK_EtwMutex0)" )
       );
 
       if (hMutex != nullptr)
       {
-        if (WaitForSingleObject (hMutex, INFINITE) == WAIT_OBJECT_0)
+        if (SK_Etw_LockSessions (hMutex))
         {
           auto constexpr __MaxPresentMonSessions =
             SK_SharedMemory_v1::EtwSessionList_s::__MaxPresentMonSessions;
 
-          auto first_free_idx   = __MaxPresentMonSessions,
-               first_uninit_idx = __MaxPresentMonSessions;
+          auto& sessions =
+            pSharedMem->EtwSessions;
+
+          const DWORD dwOwnPid = GetCurrentProcessId ();
+                int   own_idx  = __MaxPresentMonSessions;
 
           for ( int i = 0;   i < __MaxPresentMonSessions;
                            ++i )
           {
-            if ( ( first_free_idx == __MaxPresentMonSessions ) &&
-                     pSharedMem->EtwSessions.PresentMon [i].dwPid != 0x0 )
+            const DWORD dwPid =
+              sessions.PresentMon [i].dwPid;
+
+            if (dwPid == dwOwnPid)
+              own_idx = i;
+
+            // Reclaim sessions belonging to processes that have exited
+            else if (dwPid != 0x0 && (! SK_Etw_IsSessionOwnerAlive (dwPid)))
             {
-              SK_AutoHandle hProcess (
-                OpenProcess ( PROCESS_QUERY_INFORMATION, FALSE,
-                                pSharedMem->EtwSessions.PresentMon [i].dwPid )
-              );
-
-              DWORD dwExitCode = 0x0;
-
-              if (                      hProcess != nullptr    &&
-                   GetExitCodeProcess ( hProcess, &dwExitCode) &&
-                                                   dwExitCode  != STILL_ACTIVE )
+              if (sessions.PresentMonEx [i].hSession != 0)
               {
-                hProcess.Close ();
-                first_free_idx = i;
+                SK_PresentMon::DisableProviders (sessions.PresentMonEx [i].hSession);
+
+                struct TraceProperties : public EVENT_TRACE_PROPERTIES {
+                  wchar_t mSessionName [MAX_PATH];
+                };
+
+                TraceProperties
+                  sessionProps                  = {                              };
+                  sessionProps.Wnode.BufferSize = (ULONG) sizeof (TraceProperties);
+                  sessionProps.LoggerNameOffset = offsetof (TraceProperties, mSessionName);
+
+                ControlTraceW (sessions.PresentMonEx [i].hSession, nullptr, &sessionProps, EVENT_TRACE_CONTROL_STOP);
               }
 
-              if (hProcess == nullptr)
-              {
-                if (pSharedMem->EtwSessions.PresentMonEx [i].hTrace != INVALID_PROCESSTRACE_HANDLE)
-                {
-                                 CloseTrace       (pSharedMem->EtwSessions.PresentMonEx [i].hTrace);
-                  SK_PresentMon::DisableProviders (pSharedMem->EtwSessions.PresentMonEx [i].hSession);
-
-                  struct TraceProperties : public EVENT_TRACE_PROPERTIES {
-                    wchar_t mSessionName [MAX_PATH];
-                  };
-
-                  TraceProperties
-                    sessionProps                  = {                              };
-                    sessionProps.Wnode.BufferSize = (ULONG) sizeof (TraceProperties);
-                    sessionProps.LoggerNameOffset = offsetof (TraceProperties, mSessionName);
-
-                  ControlTraceW (pSharedMem->EtwSessions.PresentMonEx [i].hSession, nullptr, &sessionProps, EVENT_TRACE_CONTROL_STOP);
-                }
-
-                  pSharedMem->EtwSessions.PresentMonEx [i].hTrace   = INVALID_PROCESSTRACE_HANDLE;
-                  pSharedMem->EtwSessions.PresentMonEx [i].hSession = 0;
-                  pSharedMem->EtwSessions.PresentMon   [i].dwPid    = 0;
-                 *pSharedMem->EtwSessions.PresentMon   [i].szName   = '\0';
-
-                if (first_uninit_idx == __MaxPresentMonSessions)
-                    first_uninit_idx = i;
-                if (first_free_idx   == __MaxPresentMonSessions)
-                    first_free_idx   = i;
-              }
-            }
-
-            else if ( pSharedMem->EtwSessions.PresentMon [i].dwPid  == 0x0 )
-            {
-              if (   *pSharedMem->EtwSessions.PresentMon [i].szName == '\0')
-              {
-                if (first_uninit_idx == __MaxPresentMonSessions)
-                    first_uninit_idx = i;
-              }
-
-              else if (first_free_idx == __MaxPresentMonSessions)
-                       first_free_idx = i;
+               sessions.PresentMonEx [i].hTrace   = INVALID_PROCESSTRACE_HANDLE;
+               sessions.PresentMonEx [i].hSession = 0;
+               sessions.PresentMon   [i].dwPid    = 0;
+              *sessions.PresentMon   [i].szName   = '\0';
             }
           }
 
-          int idx =
-            std::min (        first_uninit_idx,
-                       bReuse ? first_free_idx :
-                     __MaxPresentMonSessions - 1 );
+          // If we already have a session, then starting it failed; try the
+          //   others first and only fallback to the same one as a last resort.
+          const int first_idx =
+            (own_idx != __MaxPresentMonSessions) ? own_idx + 1 : 0;
+
+          int idx = __MaxPresentMonSessions;
+
+          for ( int i = 0;   i < __MaxPresentMonSessions;
+                           ++i )
+          {
+            const int candidate =
+              (first_idx + i) % __MaxPresentMonSessions;
+
+            const auto& session =
+              sessions.PresentMon [candidate];
+
+            // Never take a session from another running process
+            if ( candidate == own_idx ||
+                 ( session.dwPid == 0x0 && (bReuse || *session.szName == '\0') ) )
+            {
+              idx = candidate;
+              break;
+            }
+          }
+
           if (idx != __MaxPresentMonSessions)
           {
-            auto *pEtwSession =
-              &(pSharedMem->EtwSessions.PresentMon [idx]);
-
-            bool isNewSession =
-                 (pEtwSession->dwPid == 0x0);
-                  pEtwSession->dwPid = GetCurrentProcessId ();
-
-            if (isNewSession && *pEtwSession->szName == '\0')
+            // Hold only one session at a time, or retries would use them all
+            if (own_idx != __MaxPresentMonSessions && own_idx != idx)
             {
-              pEtwSession->dwSequence =
-               pSharedMem->EtwSessions.SessionControl.SequenceId++;
-
-              session_name =
-                SK_FormatString ( "%hs [%lu]",
-                  szPrefix, idx );
+              *sessions.PresentMon [own_idx].szName = '\0';
+               sessions.PresentMon [own_idx].dwPid  = 0x0;
             }
 
-            else
-            {
-                             pEtwSession->dwSequence =
-                  pSharedMem->EtwSessions.SessionControl.SequenceId++;
-              session_name = pEtwSession->szName;
-            }
+            auto& session =
+              sessions.PresentMon [idx];
+
+            session_name =
+              SK_FormatString ("%hs [%i]", szPrefix, idx);
+
+            session.dwPid      = dwOwnPid;
+            session.dwSequence = sessions.SessionControl.SequenceId++;
+
+            strncpy_s ( session.szName, session_name.c_str (),
+                                        _TRUNCATE );
           }
+
+          ReleaseMutex (hMutex);
         }
       }
     }
@@ -1059,12 +1227,12 @@ SK_Etw_UnregisterSession (const char* szPrefix)
     if (pSharedMem)
     {
       SK_AutoHandle hMutex (
-        CreateMutexW ( nullptr, TRUE, LR"(Local\SK_EtwMutex0)" )
+        CreateMutexW ( nullptr, FALSE, LR"(Local\SK_EtwMutex0)" )
       );
 
       if (hMutex != nullptr)
       {
-        if (WaitForSingleObject (hMutex, INFINITE) == WAIT_OBJECT_0)
+        if (SK_Etw_LockSessions (hMutex))
         {
           for ( int i = 0;
                     i < SK_SharedMemory_v1::EtwSessionList_s::__MaxPresentMonSessions;
@@ -1081,6 +1249,8 @@ SK_Etw_UnregisterSession (const char* szPrefix)
               unregistered_count++;
             }
           }
+
+          ReleaseMutex (hMutex);
         }
       }
     }
@@ -2447,9 +2617,7 @@ SK_Inject_ParseWhiteAndBlacklists (const std::wstring& base_path)
       else
       {
         list_file.imbue (
-// Win8.1 fallback relies on deprecated stuff, so surpress warning when compiling
-#pragma warning(suppress : 4996)
-            std::locale (std::locale::empty (),
+            std::locale (std::locale::classic (),
                          new (std::nothrow) std::codecvt_utf8 <wchar_t, 0x10ffff> ())
         );
       }
@@ -2563,6 +2731,24 @@ SK_Inject_TestWhitelists (const wchar_t* wszExecutable)
 
   return
     SK_Inject_TestUserWhitelist (wszExecutable);
+}
+
+// Fallback for games that are not whitelisted, but whose launcher is.
+//
+//  * Only meaningful for the current process; do not use this when testing
+//      the path of some other process (i.e. UWP injection).
+bool
+SK_Inject_TestParentWhitelists (void)
+{
+  const wchar_t* wszParent =
+    SK_GetParentProcessPath ();
+
+  // Unknown parent; user-defined patterns might match an empty string
+  if (*wszParent == L'\0')
+    return false;
+
+  return
+    SK_Inject_TestWhitelists (wszParent);
 }
 
 bool

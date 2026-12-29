@@ -1,5 +1,5 @@
 ﻿//
-// Copyright 2025 - 2026 Andon "Kaldaien" Coleman
+// Copyright 2025 - 2027 Andon "Kaldaien" Coleman
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to
@@ -622,6 +622,9 @@ static mono_jit_init_pfn
 using  mono_jit_init_version_pfn      = MonoDomain* (*)(const char *root_domain_name, const char *runtime_version);
 static mono_jit_init_version_pfn
        mono_jit_init_version_Original = nullptr;
+using  mono_jit_cleanup_pfn           = void        (*)(MonoDomain *domain);
+static mono_jit_cleanup_pfn
+       mono_jit_cleanup_Original      = nullptr;
 
 void SK_Unity_OnInitMono (MonoDomain* domain = nullptr);
 
@@ -672,6 +675,66 @@ mono_jit_init_version_Detour (const char *root_domain_name, const char *runtime_
   }
 
   return domain;
+}
+
+// Unity shuts its managed runtime down before it destroys the game's window, and SK's threads must
+//   not use the runtime after that. Mono even aborts the game if a thread attaches that late
+//     (Assertion at mono-threads.c, condition `result' not met).
+//
+//  * Threads created by SK must only use the runtime between a successful call to
+//      SK_Unity_EnterManaged (...) and SK_Unity_LeaveManaged (...).
+static volatile LONG SK_Unity_ManagedShutdown = FALSE;
+static volatile LONG SK_Unity_ManagedThreads  = 0;
+
+static
+void
+SK_Unity_LeaveManaged (void)
+{
+  InterlockedDecrement (&SK_Unity_ManagedThreads);
+}
+
+static
+bool
+SK_Unity_EnterManaged (void)
+{
+  InterlockedIncrement (&SK_Unity_ManagedThreads);
+
+  if (InterlockedCompareExchange (&SK_Unity_ManagedShutdown, FALSE, FALSE) == FALSE)
+  {
+    // Don't go into the runtime during shutdown, just abort whatever is going on.
+    if (! ReadAcquire (&__SK_DLL_Ending))
+      return true;
+  }
+
+  SK_Unity_LeaveManaged ();
+
+  return false;
+}
+
+// Call this right before the managed runtime shuts down.
+static
+void
+SK_Unity_BeginManagedShutdown (void)
+{
+  InterlockedExchange (&SK_Unity_ManagedShutdown, TRUE);
+
+  // SK's threads leave within a few milliseconds, but do not hang the game if one is stuck.
+  const DWORD dwStart =
+    SK_timeGetTime ();
+
+  while (ReadAcquire (&SK_Unity_ManagedThreads) > 0 && SK_timeGetTime () - dwStart < 1000UL)
+    SK_SleepEx (1UL, FALSE);
+}
+
+static
+void
+mono_jit_cleanup_Detour (MonoDomain *domain)
+{
+  SK_LOG_FIRST_CALL
+
+  SK_Unity_BeginManagedShutdown ();
+
+  mono_jit_cleanup_Original (domain);
 }
 
 #include <aetherim/image.hpp>
@@ -854,6 +917,15 @@ SK_Unity_HookMonoInit (void)
     static_cast_p2p <void> (&mono_jit_exec_Original),
                            &pfnMonoJitExec );
   SK_QueueEnableHook (      pfnMonoJitExec );
+
+  // Unity calls mono_unity_jit_cleanup, which jumps to mono_jit_cleanup.
+  void*                   pfnMonoJitCleanup = nullptr;
+  SK_CreateDLLHook (  loaded_mono_dll,
+                            "mono_jit_cleanup",
+                             mono_jit_cleanup_Detour,
+    static_cast_p2p <void> (&mono_jit_cleanup_Original),
+                           &pfnMonoJitCleanup );
+  SK_QueueEnableHook (      pfnMonoJitCleanup );
   SK_ApplyQueuedHooks();
 
   // If this was pre-loaded, then the above hooks never run and we should initialize everything immediately...
@@ -907,16 +979,16 @@ struct {
   } InControl;
 } SK_Unity_MonoClasses;
 
-typedef int (__fastcall *il2cpp_init_pfn)(const char* domain_name);
-typedef int (__fastcall *il2cpp_init_utf16_pfn)(const wchar_t* domain_name);
-typedef void (__fastcall *il2cpp_shutdown_pfn)(void);
+typedef int  (__cdecl *il2cpp_init_pfn)(const char* domain_name);
+typedef int  (__cdecl *il2cpp_init_utf16_pfn)(const wchar_t* domain_name);
+typedef void (__cdecl *il2cpp_shutdown_pfn)(void);
 
 static il2cpp_init_pfn       il2cpp_init_Original       = nullptr;
 static il2cpp_init_utf16_pfn il2cpp_init_utf16_Original = nullptr;
 static il2cpp_shutdown_pfn   il2cpp_shutdown_Original   = nullptr;
 
 int
-__fastcall
+__cdecl
 il2cpp_init_Detour (const char* domain_name)
 {
   SK_LOG_FIRST_CALL
@@ -929,7 +1001,7 @@ il2cpp_init_Detour (const char* domain_name)
 }
 
 int
-__fastcall
+__cdecl
 il2cpp_init_utf16_Detour (const wchar_t* domain_name)
 {
   SK_LOG_FIRST_CALL
@@ -943,10 +1015,12 @@ il2cpp_init_utf16_Detour (const wchar_t* domain_name)
 }
 
 void
-__fastcall
+__cdecl
 il2cpp_shutdown_Detour (void)
 {
   SK_LOG_FIRST_CALL
+
+  SK_Unity_BeginManagedShutdown ();
 
   return
     il2cpp_shutdown_Original ();
@@ -993,6 +1067,14 @@ SK_Unity_Hookil2cppInit (void)
       static_cast_p2p <void> (&il2cpp_init_utf16_Original),
                            &pfnil2cpp_init_utf16 );
     SK_QueueEnableHook (    pfnil2cpp_init_utf16 );
+
+    void*                   pfnil2cpp_shutdown = nullptr;
+    SK_CreateDLLHook (       L"GameAssembly.dll",
+                              "il2cpp_shutdown",
+                               il2cpp_shutdown_Detour,
+      static_cast_p2p <void> (&il2cpp_shutdown_Original),
+                           &pfnil2cpp_shutdown );
+    SK_QueueEnableHook (    pfnil2cpp_shutdown );
 
     SK_ApplyQueuedHooks ();
 
@@ -1903,9 +1985,10 @@ SK_Unity_UpdateTimingOverrides (void)
       {
         SK_Thread_SetCurrentPriority (THREAD_PRIORITY_LOWEST);
 
-        bool attached = false;
-        bool il2cpp   = false;
-        bool mono     = false;
+        bool attached   = false;
+        bool il2cpp     = false;
+        bool mono       = false;
+        bool in_managed = false;
 
         while (! ReadAcquire (&__SK_DLL_Ending))
         {
@@ -1952,6 +2035,15 @@ SK_Unity_UpdateTimingOverrides (void)
             {
               if (! attached)
               {
+                in_managed =
+                  SK_Unity_EnterManaged ();
+
+                if (! in_managed)
+                {
+                  SK_LOGi0 (L"Unity Framerate Override: Managed runtime has shut down");
+                  break;
+                }
+
                 Il2cpp::thread_attach (Il2cpp::get_domain ());
 
                 attached = true;
@@ -1967,6 +2059,10 @@ SK_Unity_UpdateTimingOverrides (void)
                 Il2cpp::thread_detach (Il2cpp::thread_current ());
 
                 attached = false;
+
+                SK_Unity_LeaveManaged ();
+
+                in_managed = false;
               }
             }
 
@@ -1974,6 +2070,15 @@ SK_Unity_UpdateTimingOverrides (void)
             {
               if (! attached)
               {
+                in_managed =
+                  SK_Unity_EnterManaged ();
+
+                if (! in_managed)
+                {
+                  SK_LOGi0 (L"Unity Framerate Override: Managed runtime has shut down");
+                  break;
+                }
+
                 AttachThread ();
 
                 attached = true;
@@ -1989,6 +2094,10 @@ SK_Unity_UpdateTimingOverrides (void)
                 DetachCurrentThreadIfNotNative ();
 
                 attached = false;
+
+                SK_Unity_LeaveManaged ();
+
+                in_managed = false;
               }
             }
           }
@@ -2025,6 +2134,9 @@ SK_Unity_UpdateTimingOverrides (void)
           __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
 
+        if (in_managed)
+          SK_Unity_LeaveManaged ();
+
         SK_Thread_CloseSelf ();
 
         WriteRelease (&timing_thread, 0);
@@ -2044,6 +2156,12 @@ SK_Unity_SetFixedDeltaTime (float fixed_delta_time)
   {
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       AttachThread ();
 
       SK_RunOnce (LoadMonoAssembly ("UnityEngine.CoreModule"));
@@ -2245,7 +2363,8 @@ SK_Unity_SetFixedDeltaTime (float fixed_delta_time)
 
       DetachCurrentThreadIfNotNative ();
 
-      SK_Thread_CloseSelf ();
+      SK_Unity_LeaveManaged ();
+      SK_Thread_CloseSelf   ();
 
       return 0;
     }, L"[SK] SetFixedDeltaTime_mono");
@@ -2255,6 +2374,12 @@ SK_Unity_SetFixedDeltaTime (float fixed_delta_time)
   {
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       Il2cpp::thread_attach (Il2cpp::get_domain ());
 
       static il2cpp::Wrapper wrapper;
@@ -2416,7 +2541,8 @@ SK_Unity_SetFixedDeltaTime (float fixed_delta_time)
 
       Il2cpp::thread_detach (Il2cpp::thread_current ());
 
-      SK_Thread_CloseSelf ();
+      SK_Unity_LeaveManaged ();
+      SK_Thread_CloseSelf   ();
 
       return 0;
     }, L"[SK] SetFixedDeltaTime_il2cpp");
@@ -2449,6 +2575,12 @@ SK_Unity_UpdateGlyphOverride (void)
   {
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       AttachThread ();
 
       static auto assemblyInControl = SK_Unity_MonoAssemblies.assemblyInControl;
@@ -2493,6 +2625,7 @@ SK_Unity_UpdateGlyphOverride (void)
       SK_Unity_GlyphCacheDirty = true;
 
       SK_mono_thread_detach (SK_mono_thread_current ());
+      SK_Unity_LeaveManaged          ();
       SK_Thread_CloseSelf            ();
 
       return 0;
@@ -2503,6 +2636,12 @@ SK_Unity_UpdateGlyphOverride (void)
   {
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       Il2cpp::thread_attach (Il2cpp::get_domain ());
 
       static auto assemblyInControl = SK_Unity_il2cppAssemblies.assemblyInControl;
@@ -2548,6 +2687,7 @@ SK_Unity_UpdateGlyphOverride (void)
       SK_Unity_GlyphCacheDirty = true;
 
       Il2cpp::thread_detach (Il2cpp::thread_current ());
+      SK_Unity_LeaveManaged          ();
       SK_Thread_CloseSelf            ();
 
       return 0;
@@ -2649,9 +2789,9 @@ static void InControl_NativeInputDevice_Vibrate_Detour (MonoObject* __this, floa
     SK_Unity_InControl_SetDeviceStyle (__this);
 }
 
-using InControl_InputDevice_OnAttached_il2cpp_pfn    = void (__fastcall *)(void*);
-using InControl_NativeInputDevice_Vibrate_il2cpp_pfn = void (__fastcall *)(void*, float leftSpeed, float rightSpeed);
-using InControl_NativeInputDevice_Update_il2cpp_pfn  = void (__fastcall *)(void*, ULONG updateTick, float deltaTime);
+using InControl_InputDevice_OnAttached_il2cpp_pfn    = void (__cdecl *)(void*);
+using InControl_NativeInputDevice_Vibrate_il2cpp_pfn = void (__cdecl *)(void*, float leftSpeed, float rightSpeed);
+using InControl_NativeInputDevice_Update_il2cpp_pfn  = void (__cdecl *)(void*, ULONG updateTick, float deltaTime);
 
 static InControl_InputDevice_OnAttached_il2cpp_pfn    InControl_InputDevice_OnAttached_il2cpp_Original    = nullptr;
 static InControl_NativeInputDevice_Vibrate_il2cpp_pfn InControl_NativeInputDevice_Vibrate_il2cpp_Original = nullptr;
@@ -2683,7 +2823,7 @@ static void SK_Unity_InControl_SetDeviceStyle_il2cpp (void* device)
   method->invoke (device, params);
 }
 
-static void __fastcall InControl_InputDevice_OnAttached_il2cpp_Detour (void* __this)
+static void __cdecl InControl_InputDevice_OnAttached_il2cpp_Detour (void* __this)
 {
   SK_LOG_FIRST_CALL
 
@@ -2692,7 +2832,7 @@ static void __fastcall InControl_InputDevice_OnAttached_il2cpp_Detour (void* __t
   SK_Unity_InControl_SetDeviceStyle_il2cpp (__this);
 }
 
-static void __fastcall InControl_NativeInputDevice_Update_il2cpp_Detour (void* __this, ULONG updateTick, float deltaTime)
+static void __cdecl InControl_NativeInputDevice_Update_il2cpp_Detour (void* __this, ULONG updateTick, float deltaTime)
 {
   SK_LOG_FIRST_CALL
 
@@ -2719,7 +2859,7 @@ static void __fastcall InControl_NativeInputDevice_Update_il2cpp_Detour (void* _
     SK_Unity_InControl_SetDeviceStyle_il2cpp (__this);
 }
 
-static void __fastcall InControl_NativeInputDevice_Vibrate_il2cpp_Detour (void* __this, float leftSpeed, float rightSpeed)
+static void __cdecl InControl_NativeInputDevice_Vibrate_il2cpp_Detour (void* __this, float leftSpeed, float rightSpeed)
 {
   SK_LOG_FIRST_CALL
 
@@ -2749,21 +2889,21 @@ struct {
   DWORD until      =    0;
 } static motors_ [2];
 
-using  VibrationController_Rumble_il2cpp_pfn = void(__fastcall *)(void*,void*,float level, float duration);
+using  VibrationController_Rumble_il2cpp_pfn = void(__cdecl *)(void*,void*,float level, float duration);
 static VibrationController_Rumble_il2cpp_pfn
        VibrationController_Rumble_il2cpp_Original = nullptr;
 
-using  Rewired_Joystick_get_supportsVibration_il2cpp_pfn = bool(__fastcall *)(void*);
+using  Rewired_Joystick_get_supportsVibration_il2cpp_pfn = bool(__cdecl *)(void*);
 static Rewired_Joystick_get_supportsVibration_il2cpp_pfn
        Rewired_Joystick_get_supportsVibration_il2cpp_Original = nullptr;
 
-using  Rewired_Joystick_get_vibrationMotorCount_il2cpp_pfn = int(__fastcall *)(void*);
+using  Rewired_Joystick_get_vibrationMotorCount_il2cpp_pfn = int(__cdecl *)(void*);
 static Rewired_Joystick_get_vibrationMotorCount_il2cpp_pfn
        Rewired_Joystick_get_vibrationMotorCount_il2cpp_Original = nullptr;
 
-using Rewired_Joystick_SetVibration4_il2cpp_pfn  = void(__fastcall *)(void*, float leftMotorLevel, float rightMotorLevel, float leftMotorDuration, float rightMotorDuration);
-using Rewired_Joystick_SetVibration2_il2cpp_pfn  = void(__fastcall *)(void*, float leftMotorLevel, float rightMotorLevel);
-using Rewired_Joystick_StopVibration_il2cpp_pfn  = void(__fastcall *)(void*);
+using Rewired_Joystick_SetVibration4_il2cpp_pfn  = void(__cdecl *)(void*, float leftMotorLevel, float rightMotorLevel, float leftMotorDuration, float rightMotorDuration);
+using Rewired_Joystick_SetVibration2_il2cpp_pfn  = void(__cdecl *)(void*, float leftMotorLevel, float rightMotorLevel);
+using Rewired_Joystick_StopVibration_il2cpp_pfn  = void(__cdecl *)(void*);
 
 static Rewired_Joystick_SetVibration4_il2cpp_pfn
        Rewired_Joystick_SetVibration4_il2cpp_Original = nullptr;
@@ -2836,7 +2976,7 @@ void Rewired_Joystick_SetVibration_Impl (float leftMotorLevel, float rightMotorL
 
 static
 void
-__fastcall
+__cdecl
 VibrationController_Rumble_il2cpp_Detour (void* __this, void* __player, float level, float duration)
 {
   SK_LOG_FIRST_CALL
@@ -2848,7 +2988,7 @@ VibrationController_Rumble_il2cpp_Detour (void* __this, void* __player, float le
 
 static
 void
-__fastcall
+__cdecl
 Rewired_Joystick_SetVibration4_il2cpp_Detour (void* __this, float leftMotorLevel, float rightMotorLevel, float leftMotorDuration, float rightMotorDuration)
 {
   SK_LOG_FIRST_CALL
@@ -2860,7 +3000,7 @@ Rewired_Joystick_SetVibration4_il2cpp_Detour (void* __this, float leftMotorLevel
 
 static
 void
-__fastcall
+__cdecl
 Rewired_Joystick_SetVibration2_il2cpp_Detour (void* __this, float leftMotorLevel, float rightMotorLevel)
 {
   SK_LOG_FIRST_CALL
@@ -2872,7 +3012,7 @@ Rewired_Joystick_SetVibration2_il2cpp_Detour (void* __this, float leftMotorLevel
 
 static
 void
-__fastcall
+__cdecl
 Rewired_Joystick_StopVibration_il2cpp_Detour (void* __this)
 {
   SK_LOG_FIRST_CALL
@@ -2888,7 +3028,7 @@ Rewired_Joystick_StopVibration_il2cpp_Detour (void* __this)
 
 static
 bool
-__fastcall
+__cdecl
 Rewired_Joystick_get_supportsVibration_il2cpp_Detour (void* __this)
 {
   SK_LOG_FIRST_CALL
@@ -2914,7 +3054,7 @@ Rewired_Joystick_get_supportsVibration_il2cpp_Detour (void* __this)
 
 static
 int
-__fastcall
+__cdecl
 Rewired_Joystick_get_vibrationMotorCount_il2cpp_Detour (void* __this)
 {
   SK_LOG_FIRST_CALL
@@ -2956,6 +3096,13 @@ SK_Unity_SetupInputHooks_il2cpp (void)
   SK_RunOnce (
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SetEvent (hil2cppInitFinished);
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       Il2cpp::thread_attach (Il2cpp::get_domain ());
 
       SK_Unity_il2cppAssemblies.assemblyCSharp           = Aetherim.get_image ("Assembly-CSharp.dll");
@@ -3143,6 +3290,7 @@ SK_Unity_SetupInputHooks_il2cpp (void)
       SetEvent (hil2cppInitFinished);
 
       Il2cpp::thread_detach (Il2cpp::thread_current ());
+      SK_Unity_LeaveManaged          ();
       SK_Thread_CloseSelf            ();
 
       return 0;
@@ -3290,6 +3438,13 @@ SK_Unity_SetupInputHooks (void)
   SK_RunOnce (
     SK_Thread_CreateEx ([](LPVOID)->DWORD
     {
+      if (! SK_Unity_EnterManaged ())
+      {
+        SetEvent (hMonoInitFinished);
+        SK_Thread_CloseSelf ();
+        return 0;
+      }
+
       AttachThread ();
 
       // Optional, may not exist.
@@ -3455,6 +3610,7 @@ SK_Unity_SetupInputHooks (void)
       SetEvent (hMonoInitFinished);
 
       SK_mono_thread_detach (SK_mono_thread_current ());
+      SK_Unity_LeaveManaged          ();
       SK_Thread_CloseSelf            ();
 
       return 0;
