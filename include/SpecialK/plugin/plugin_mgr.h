@@ -141,9 +141,6 @@ HRESULT __stdcall
      SK_DS3_PresentFirstFrame  (IUnknown *, UINT, UINT);
 
 HRESULT __stdcall
-     SK_FAR_PresentFirstFrame  (IUnknown *, UINT, UINT);
-
-HRESULT __stdcall
      SK_IT_PresentFirstFrame   (IUnknown *, UINT, UINT);
 
 HRESULT __stdcall
@@ -227,8 +224,6 @@ extern bool __SK_MHW_KillAntiDebug;
 
 void __stdcall SK_AKEF_ExitGame (void);
 
-bool __stdcall SK_FAR_IsPlugIn      (void);
-void __stdcall SK_FAR_ControlPanel  (void);
 
 extern volatile LONG __SK_SHENMUE_FinishedButNotPresented;
 extern volatile LONG __SK_SHENMUE_FullAspectCutscenes;
