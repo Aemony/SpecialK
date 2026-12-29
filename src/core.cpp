@@ -49,6 +49,8 @@
 
 #include <SpecialK/wgc/wgc_registrar.h>
 
+#include <SpecialK/diagnostics/live_patch.h>
+
 
 #include <SpecialK/commands/mem.inl>
 #include <SpecialK/commands/update.inl>
@@ -1108,6 +1110,8 @@ SK_InitFinishCallback (void)
 
   SK_EnableApplyQueuedHooks ();
   SK_ApplyQueuedHooks       ();
+
+  SK_LivePatch_Init ();
 
   dll_log->LogEx (false, L"------------------------------------------------"
                          L"-------------------------------------------\n" );
@@ -4811,6 +4815,8 @@ SK_EndBufferSwap (HRESULT hr, IUnknown* device, SK_TLS* pTLS)
   {
     SK_Input_UninstallLowLevelKeyboardHook ();
   }
+
+  SK_LivePatch_EndFrame ();
 
   // Invoke any plug-in's frame end callback
   for ( auto end_frame_fn : plugin_mgr->end_frame_fns )
