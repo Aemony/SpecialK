@@ -28,6 +28,7 @@
 
 #include <SpecialK/control_panel/d3d11.h>
 #include <SpecialK/control_panel/osd.h>
+#include <SpecialK/control_panel/search.h>
 
 #include <SpecialK/render/dxgi/dxgi_swapchain.h>
 #include <SpecialK/render/d3d11/d3d11_core.h>
@@ -169,13 +170,13 @@ SK_ImGui_DrawTexCache_Chart (void)
       config.imgui.scale;
 
     ImGui::SameLine      ();
-    ImGui::ItemSize      (ImVec2 (50.0f * ui_scale, 0.0f));
+    ImGui::Dummy         (ImVec2 (50.0f * ui_scale, 0.0f));
     ImGui::SameLine      ();
 
     ImGui::SeparatorEx   (ImGuiSeparatorFlags_Vertical);
 
     ImGui::SameLine      ();
-    ImGui::ItemSize      (ImVec2 (50.0f * ui_scale, 0.0f));
+    ImGui::Dummy         (ImVec2 (50.0f * ui_scale, 0.0f));
     ImGui::SameLine      ();
     ImGui::Checkbox      ("Vibrate on cache miss", &config.textures.cache.vibrate_on_miss);
 
@@ -1272,13 +1273,13 @@ SK::ControlPanel::D3D11::Draw (void)
       ImGui::EndGroup   ();
 
       ImGui::SameLine   ();
-      ImGui::ItemSize   (ImVec2 (50.0f * ui_scale, 0.0f));
+      ImGui::Dummy      (ImVec2 (50.0f * ui_scale, 0.0f));
       ImGui::SameLine   ();
 
       ImGui::SeparatorEx (ImGuiSeparatorFlags_Vertical);
 
       ImGui::SameLine   ();
-      ImGui::ItemSize   (ImVec2 (50.0f * ui_scale, 0.0f));
+      ImGui::Dummy      (ImVec2 (50.0f * ui_scale, 0.0f));
       ImGui::SameLine   ();
 
       ImGui::BeginGroup ();
@@ -1525,9 +1526,9 @@ SK::ControlPanel::D3D11::Draw (void)
         config.utility.save_async_if (changed);
       }
 
-      ImGui::TreePop  ();
-
       SK_ImGui_DrawTexCache_Chart ();
+
+      ImGui::TreePop  ();
     }
 
     static bool enable_resolution_limits =
@@ -1652,7 +1653,7 @@ SK::ControlPanel::D3D11::Draw (void)
         ImGui::Checkbox ( "Enable D3D11 Debug Layer",
                     &config.render.dxgi.debug_layer );
       
-        if (config.render.dxgi.debug_layer)
+        if (config.render.dxgi.debug_layer && (! Search::IsActive ()))
         {
           SK_ComQIPtr <ID3D11Debug>
               pDebugD3D11 (rb.device);

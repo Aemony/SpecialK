@@ -258,6 +258,23 @@ SK_ICommandProcessor::RemoveVariable (const char* szVariable)
   return false;
 }
 
+std::unordered_map <const void*, std::string>
+SK_ICommandProcessor::GetVariableNames (void)
+{
+  std::scoped_lock <SK_Thread_HybridSpinlock>
+        scope_lock (*add_remove_var_lock);
+
+  std::unordered_map <const void*, std::string> names;
+
+  for (const auto& [name, variable] : variables_)
+  {
+    if (variable != nullptr && variable->getValuePointer () != nullptr)
+      names.emplace (variable->getValuePointer (), name);
+  }
+
+  return names;
+}
+
 const SK_IVariable*
 SK_ICommandProcessor::FindVariable (const char* szVariable)
 {

@@ -23,6 +23,7 @@
 
 #include <SpecialK/stdafx.h>
 #include <SpecialK/control_panel/input.h>
+#include <SpecialK/control_panel/search.h>
 #include <SpecialK/render/d3d11/d3d11_core.h> // For HUDless keybinding
 
 #include <imgui/font_awesome.h>
@@ -1348,7 +1349,8 @@ SK::ControlPanel::Input::Draw (void)
         else
         {
 #endif
-          config.input.gamepad.xinput.auto_slot_assign = false;
+          if (! Search::IsActive ())
+            config.input.gamepad.xinput.auto_slot_assign = false;
 #if 0
         }
 #endif
@@ -1453,8 +1455,10 @@ SK::ControlPanel::Input::Draw (void)
           ImGui::EndTooltip ();
         }
 
-        ImGui::ItemSize ( ImVec2 (0.0f, 0.0f),
-          ImGui::GetStyle ( ).FramePadding.y );
+        // Only to align what comes next
+        if (! Search::IsActive ())
+          ImGui::ItemSize ( ImVec2 (0.0f, 0.0f),
+            ImGui::GetStyle ( ).FramePadding.y );
 
         SK_ImGui_ProcessGamepadStatusBar (true);
         ImGui::SameLine   ( );
@@ -2672,7 +2676,7 @@ SK::ControlPanel::Input::Draw (void)
             }
             ImGui::EndGroup        ();
             ImGui::TreePop         ();
-            if (mapping_idx != 0)
+            if (mapping_idx != 0 && ! SK_ImGui_IsIndexing ())
             {
               if (! ImGui::IsPopupOpen ("PlayStationButtonBinding_v1"))
                     ImGui::OpenPopup   ("PlayStationButtonBinding_v1");
