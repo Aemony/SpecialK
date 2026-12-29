@@ -46,6 +46,8 @@
 #include <SpecialK/control_panel/platform.h>
 #include <SpecialK/control_panel/window.h>
 
+#include <SpecialK/diagnostics/live_patch.h>
+
 #include <SpecialK/storefront/epic.h>
 #include <SpecialK/storefront/gog.h>
 
@@ -7945,6 +7947,7 @@ static constexpr uint32_t UPLAY_OVERLAY_PS_CRC32C  { 0x35ae281c };
   Search::SetPage ({ Page::PlugIns });
 
   SK::ControlPanel::PlugIns::Draw  ();
+  SK_LivePatch_ControlPanel        ();
   SK::ControlPanel::Platform::Draw ();
 
   Search::SetPage ({ Page::Compatibility });
