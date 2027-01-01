@@ -20,6 +20,7 @@
 **/
 
 #include <SpecialK/stdafx.h>
+#include <SpecialK/render/dxgi/dxgi_util.h>
 
 #ifdef  __SK_SUBSYSTEM__
 #undef  __SK_SUBSYSTEM__
@@ -40,15 +41,15 @@ using finish_pfn = void (WINAPI *)(void);
 #define SK_DI7_HIDE(type)  SK_DI7_Backend->markHidden (type);
 
 
-#define DINPUT7_CALL(_Ret, _Call) {                                     \
-  dll_log->LogEx (true, L"[   Input  ]  Calling original function: ");  \
-  (_Ret) = (_Call);                                                     \
-  _com_error err ((_Ret));                                              \
-  if ((_Ret) != S_OK)                                                   \
-    dll_log->LogEx (false, L"(ret=0x%04x - %s)\n", err.WCode (),        \
-                                                   err.ErrorMessage ());\
-  else                                                                  \
-    dll_log->LogEx (false, L"(ret=S_OK)\n");                            \
+#define DINPUT7_CALL(_Ret, _Call) {                                      \
+/*dll_log->LogEx (true, L"[   Input  ]  Calling original function: ");*/ \
+  (_Ret) = (_Call);                                                      \
+/*_com_error err ((_Ret));                                               \
+  if ((_Ret) != S_OK)                                                    \
+    dll_log->LogEx (false, L"(ret=0x%04x - %s)\n", err.WCode        (),  \
+                                                   err.ErrorMessage ()); \
+  else                                                                   \
+    dll_log->LogEx (false, L"(ret=S_OK)\n");                          */ \
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -564,7 +565,7 @@ UNREFERENCED_PARAMETER (user);
       SK_BootDXGI ();
 
     // Alternate form (or D3D10, but we don't care about that right now)
-    else if (dxgi || SK_GetModuleHandle (L"dxgi.dll"))
+    else if (dxgi || (SK_GetModuleHandle (L"dxgi.dll") && SK_DXGI_IsLoadedByApplication ()))
       SK_BootDXGI ();
 
 

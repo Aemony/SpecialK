@@ -521,9 +521,6 @@ DllMain ( HMODULE hModule,
     //
     case DLL_PROCESS_ATTACH:
     {
-      if (SK_IsServiceHost ())
-        return FALSE;
-
       WriteULongRelease (&__SK_DLL_InitThreadId, GetCurrentThreadId ());
 
       int process_protection =

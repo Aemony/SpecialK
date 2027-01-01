@@ -218,7 +218,8 @@ bool           SK_GetUserProfileDir         (wchar_t*       buf, uint32_t* pdwLe
 bool           SK_IsTrue                    (const wchar_t* string);
 bool           SK_IsAdmin                   (void);
 void           SK_ElevateToAdmin            (const wchar_t* wszCmd     = nullptr,
-                                             bool           bRestart   = true);
+                                             bool           bRestart   = true,
+                                             DWORD          dwWaitTime = 0UL);
 void           SK_RestartGame               (const wchar_t* wszDLL     = nullptr,
                                              const wchar_t* wszFailMsg = nullptr);
 int            SK_MessageBox                (std::wstring caption,
@@ -322,6 +323,7 @@ wchar_t*       SK_StripUserNameFromPathW    (wchar_t* wszInOut);
 
 FARPROC WINAPI SK_GetProcAddress            (const HMODULE  hMod,      const char* szFunc) noexcept;
 FARPROC WINAPI SK_GetProcAddress            (const wchar_t* wszModule, const char* szFunc);
+bool           SK_IsOrdinalNamed            (HMODULE hMod, WORD wOrdinal) noexcept; // True if an export has a name, not just an ordinal
 
 
 std::wstring

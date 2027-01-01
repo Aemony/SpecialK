@@ -1092,6 +1092,11 @@ struct {
   } gl;
 
   struct {
+    sk::ParameterBool*    use_dxgi_present_ids    = nullptr;
+    sk::ParameterBool*    enable_debug            = nullptr;
+  } vk;
+
+  struct {
     sk::ParameterBool*    force_d3d9ex            = nullptr;
     sk::ParameterBool*    impure                  = nullptr;
     sk::ParameterBool*    enable_texture_mods     = nullptr;
@@ -2285,6 +2290,11 @@ auto DeclKeybind =
     ConfigEntry (render.gl.enable_debug,                 L"Enable OpenGL Debug Output (in legacy OpenGL games)",       dll_ini,         L"OpenGL.System",         L"EnableDebug"),
     ConfigEntry (render.gl.prefer_10bpc,                 L"Use 10-bpc in SDR if the game's pixel type allows it",      dll_ini,         L"OpenGL.System",         L"Prefer10bpc"),
     ConfigEntry (render.gl.upgrade_zbuffer,              L"Use the most precise Z-buffer possible (usually 24-bit)",   dll_ini,         L"OpenGL.System",         L"UpgradeZBuffer"),
+
+    // Vulkan
+    //////////////////////////////////////////////////////////////////////////
+    ConfigEntry (render.vk.use_dxgi_present_ids,         L"Use DXGI Interop Present IDs instead of native Vulkan.",    dll_ini,         L"Vulkan.System",         L"UsePresentIDsFromDXGI"),
+    ConfigEntry (render.vk.enable_debug,                 L"Enable Vulkan Debug Output (best with Validation Layer)",   dll_ini,         L"Vulkan.System",         L"EnableDebug"),
 
     // D3D9
     //////////////////////////////////////////////////////////////////////////
@@ -5336,6 +5346,12 @@ auto DeclKeybind =
   render.gl.upgrade_zbuffer->load (config.render.gl.upgrade_zbuffer);
 
 
+  // Vulkan
+  //
+  render.vk.enable_debug->load         (config.render.vk.debug.enable);
+  render.vk.use_dxgi_present_ids->load (config.render.vk.use_dxgi_present_ids);
+
+
   // DXGI
   //
   render.framerate.max_delta_time->load   (config.render.framerate.max_delta_time);
@@ -7860,6 +7876,9 @@ SK_SaveConfig ( std::wstring name,
     render.gl.upgrade_zbuffer->store (config.render.gl.upgrade_zbuffer);
   }
 
+  render.vk.enable_debug->store         (config.render.vk.debug.enable);
+  render.vk.use_dxgi_present_ids->store (config.render.vk.use_dxgi_present_ids);
+
   reshade_cfg.draw_first->store               (config.reshade.draw_first);
   reshade_cfg.allow_runtime_tracking->store   (config.reshade.allow_runtime_tracking);
   reshade_cfg.require_fg_pacing_fix->store    (config.reshade.require_fg_pacing_fix);
@@ -8939,6 +8958,13 @@ SK_AppCache_Manager::addAppToCache ( const wchar_t* wszFullPath,
   {
     if (StrStrIW (wszFullPath, LR"(SteamApps\common\)") == nullptr)
         return false;
+
+    // No name: Steam's manifest for the game could not be read (Steam rewrites it as games start and stop).
+    //
+    //   Keep the name that is known: an empty one sends this start to the profile <program.exe>.  A game that
+    //     is not known yet still starts there, and moves to its own profile once the name can be read.
+    if (*wszAppName == L'\0')
+      return false;
 
     iSK_INISection& rev_map =
       app_cache_db->get_section (L"AppID_Cache.RevMap");
