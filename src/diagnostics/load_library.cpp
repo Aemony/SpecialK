@@ -463,6 +463,11 @@ SK_TraceLoadLibrary (       HMODULE hCallingMod,
     }
   }
 
+  // D3DX9 is usually a static import of whatever was just loaded, so the name
+  //   of the DLL is not a reliable way to tell when this is necessary.
+  extern void SK_D3D9_HookD3DX9 (bool apply_immediately);
+              SK_D3D9_HookD3DX9 (true);
+
   extern bool SK_DXGI_IsLoadedByApplication (void) noexcept;
   extern void SK_DXGI_NoteApplicationLoad   (void) noexcept;
 
